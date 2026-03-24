@@ -1,0 +1,13 @@
+build/
+build_msvc/
+.cache/
+__pycache__/
+*.pyc
+*.so
+*.dll
+*.o
+*.a
+3rdparty/aadc/
+CMakeUserPresets.json
+.vscode/
+.idea/
