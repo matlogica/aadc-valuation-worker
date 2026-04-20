@@ -1,0 +1,407 @@
+/*
+ * ResultStorage - Abstract interface and InMemoryResultStorage
+ *
+ * Pluggable storage backend for calculation results (NPV, sensitivities).
+ * Results are pushed here after calculate() so they can be routed to
+ * external systems (filesystem, HazelCast, in-memory, etc.).
+ *
+ * Trade-level data is grouped by kernel pack (not by scope).
+ * Pack ID = kernel index (sequential: 0, 1, 2, ...).
+ */
+
+#pragma once
+
+#include "CommonTypes.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <memory>
+#include <stdexcept>
+#include <unordered_map>
+#include <vector>
+
+namespace aadc_liverisk {
+
+inline int64_t epochMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Abstract Interface
+// ═══════════════════════════════════════════════════════════════════════════
+
+class ResultStorage {
+public:
+    virtual ~ResultStorage() = default;
+
+    // Lifecycle hooks (begin/end of a store cycle)
+    virtual void beginStore(int64_t calculationId) { (void)calculationId; }
+    virtual void endStore() {}
+
+    // Timing metadata (called between beginStore/endStore)
+    virtual void storeTimings(int64_t calcStartMs, int64_t pricingEndMs) {
+        (void)calcStartMs; (void)pricingEndMs;
+    }
+
+    // Registration: called from addTrades() to persist TradeId→(packId, index) mapping
+    virtual void registerTradePack(int64_t packId, const std::vector<TradeId>& tradeIds) {
+        (void)packId; (void)tradeIds;
+    }
+
+    // Per-scope NPV
+    virtual void storeScopeNpv(ScopeId scopeId, double npv) = 0;
+
+    // Per-scope bucketed risk (parallel vectors: bucketIds[i] <-> values[i])
+    virtual void storeScopeBucketedSensitivities(
+        ScopeId scopeId,
+        const std::vector<BucketId>& bucketIds,
+        const std::vector<double>& values) = 0;
+
+    // Per-scope sensitivities (only called when storeSensitivities=true)
+    virtual void storeScopeSensitivities(
+        ScopeId scopeId,
+        const std::vector<SensitivityId>& sensitivityIds,
+        const std::vector<double>& values) = 0;
+
+    // Per-trade NPVs (batched: tradeIds[i] <-> npvs[i]), grouped by kernel pack
+    virtual void storeTradeNpvs(
+        int64_t packId,
+        const std::vector<TradeId>& tradeIds,
+        const std::vector<double>& npvs) = 0;
+
+    // Per-trade bucketed risk (batched matrix: rows=trades, cols=bucketIds), grouped by kernel pack
+    // riskMatrix is row-major: riskMatrix[i * bucketIds.size() + j] = trade i, bucket j
+    virtual void storeTradeBucketedSensitivities(
+        int64_t packId,
+        const std::vector<TradeId>& tradeIds,
+        const std::vector<BucketId>& bucketIds,
+        const std::vector<double>& riskMatrix) = 0;
+
+    // Per-trade sensitivities (batched matrix, only called when storeSensitivities=true), grouped by kernel pack
+    virtual void storeTradeSensitivities(
+        int64_t packId,
+        const std::vector<TradeId>& tradeIds,
+        const std::vector<SensitivityId>& sensitivityIds,
+        const std::vector<double>& riskMatrix) = 0;
+
+    // Name metadata: called from storeResults() to persist human-readable names
+    virtual void storeNameMappings(
+        const std::vector<std::pair<ScopeId, std::string>>& scopeNames,
+        const std::vector<std::pair<BucketId, std::string>>& bucketNames,
+        const std::vector<std::pair<SensitivityId, std::string>>& sensitivityNames,
+        const std::vector<std::pair<TradeId, std::string>>& tradeNames,
+        const std::vector<std::pair<TradeId, std::vector<ScopeId>>>& tradeScopes
+    ) {
+        (void)scopeNames; (void)bucketNames; (void)sensitivityNames;
+        (void)tradeNames; (void)tradeScopes;
+    }
+};
+
+// ═══════════════════════════════════════════════════════════════════════════
+// In-Memory Implementation
+// ═══════════════════════════════════════════════════════════════════════════
+
+class InMemoryResultStorage : public ResultStorage {
+public:
+    void beginStore(int64_t calculationId) override {
+        calculationId_ = calculationId;
+        scopeData_.clear();
+        tradeGroupData_.clear();
+    }
+
+    int64_t getCalculationId() const { return calculationId_; }
+
+    void endStore() override {}
+
+    void storeTimings(int64_t calcStartMs, int64_t pricingEndMs) override {
+        calcStartMs_ = calcStartMs;
+        pricingEndMs_ = pricingEndMs;
+    }
+
+    int64_t getCalcStartMs() const { return calcStartMs_; }
+    int64_t getPricingEndMs() const { return pricingEndMs_; }
+
+    void registerTradePack(int64_t packId, const std::vector<TradeId>& tradeIds) override {
+        auto& pack = registeredPacks_[packId];
+        pack = tradeIds;
+        for (size_t i = 0; i < tradeIds.size(); ++i) {
+            tradeToPackMapping_[tradeIds[i]] = {packId, static_cast<int32_t>(i)};
+        }
+    }
+
+    void storeScopeNpv(ScopeId scopeId, double npv) override {
+        scopeData_[scopeId].npv = npv;
+    }
+
+    void storeScopeBucketedSensitivities(
+        ScopeId scopeId,
+        const std::vector<BucketId>& bucketIds,
+        const std::vector<double>& values) override {
+        auto& d = scopeData_[scopeId];
+        d.bucketIds = bucketIds;
+        d.bucketValues = values;
+    }
+
+    void storeScopeSensitivities(
+        ScopeId scopeId,
+        const std::vector<SensitivityId>& sensitivityIds,
+        const std::vector<double>& values) override {
+        auto& d = scopeData_[scopeId];
+        d.sensitivityIds = sensitivityIds;
+        d.sensitivityValues = values;
+    }
+
+    void storeTradeNpvs(
+        int64_t packId,
+        const std::vector<TradeId>& tradeIds,
+        const std::vector<double>& npvs) override {
+        auto& d = tradeGroupData_[packId];
+        d.tradeIds = tradeIds;
+        d.npvs = npvs;
+    }
+
+    void storeTradeBucketedSensitivities(
+        int64_t packId,
+        const std::vector<TradeId>& tradeIds,
+        const std::vector<BucketId>& bucketIds,
+        const std::vector<double>& riskMatrix) override {
+        auto& d = tradeGroupData_[packId];
+        d.tradeIds = tradeIds;
+        d.bucketIds = bucketIds;
+        d.bucketedSensitivities = riskMatrix;
+    }
+
+    void storeTradeSensitivities(
+        int64_t packId,
+        const std::vector<TradeId>& tradeIds,
+        const std::vector<SensitivityId>& sensitivityIds,
+        const std::vector<double>& riskMatrix) override {
+        auto& d = tradeGroupData_[packId];
+        d.tradeIds = tradeIds;
+        d.sensitivityIds = sensitivityIds;
+        d.sensitivities = riskMatrix;
+    }
+
+    void storeNameMappings(
+        const std::vector<std::pair<ScopeId, std::string>>& scopeNames,
+        const std::vector<std::pair<BucketId, std::string>>& bucketNames,
+        const std::vector<std::pair<SensitivityId, std::string>>& sensitivityNames,
+        const std::vector<std::pair<TradeId, std::string>>& tradeNames,
+        const std::vector<std::pair<TradeId, std::vector<ScopeId>>>& tradeScopes
+    ) override {
+        scopeNames_.clear();
+        for (const auto& p : scopeNames) scopeNames_[p.first] = p.second;
+        bucketNames_.clear();
+        for (const auto& p : bucketNames) bucketNames_[p.first] = p.second;
+        sensitivityNames_.clear();
+        for (const auto& p : sensitivityNames) sensitivityNames_[p.first] = p.second;
+        tradeNames_.clear();
+        for (const auto& p : tradeNames) tradeNames_[p.first] = p.second;
+        tradeScopes_.clear();
+        for (const auto& p : tradeScopes) tradeScopes_[p.first] = p.second;
+    }
+
+    // ───────────────────────────────────────────────────────────────────
+    // Read-back: name metadata
+    // ───────────────────────────────────────────────────────────────────
+
+    const std::unordered_map<ScopeId, std::string>& getScopeNames() const { return scopeNames_; }
+    const std::unordered_map<BucketId, std::string>& getBucketNames() const { return bucketNames_; }
+    const std::unordered_map<SensitivityId, std::string>& getSensitivityNames() const { return sensitivityNames_; }
+    const std::unordered_map<TradeId, std::string>& getTradeNames() const { return tradeNames_; }
+    const std::unordered_map<TradeId, std::vector<ScopeId>>& getTradeScopes() const { return tradeScopes_; }
+
+    std::string getScopeName(ScopeId id) const {
+        auto it = scopeNames_.find(id); return it != scopeNames_.end() ? it->second : "";
+    }
+    std::string getBucketName(BucketId id) const {
+        auto it = bucketNames_.find(id); return it != bucketNames_.end() ? it->second : "";
+    }
+    std::string getTradeName(TradeId id) const {
+        auto it = tradeNames_.find(id); return it != tradeNames_.end() ? it->second : "";
+    }
+
+    // ───────────────────────────────────────────────────────────────────
+    // Read-back: per-scope
+    // ───────────────────────────────────────────────────────────────────
+
+    double getScopeNpv(ScopeId scopeId) const {
+        auto it = scopeData_.find(scopeId);
+        if (it == scopeData_.end())
+            throw std::runtime_error("InMemoryResultStorage::getScopeNpv: scope not stored");
+        return it->second.npv;
+    }
+
+    std::vector<BucketId> getScopeBucketIds(ScopeId scopeId) const {
+        auto it = scopeData_.find(scopeId);
+        if (it == scopeData_.end()) return {};
+        return it->second.bucketIds;
+    }
+
+    std::vector<double> getScopeBucketValues(ScopeId scopeId) const {
+        auto it = scopeData_.find(scopeId);
+        if (it == scopeData_.end()) return {};
+        return it->second.bucketValues;
+    }
+
+    bool hasScopeSensitivities(ScopeId scopeId) const {
+        auto it = scopeData_.find(scopeId);
+        if (it == scopeData_.end()) return false;
+        return !it->second.sensitivityIds.empty();
+    }
+
+    std::vector<SensitivityId> getScopeSensitivityIds(ScopeId scopeId) const {
+        auto it = scopeData_.find(scopeId);
+        if (it == scopeData_.end()) return {};
+        return it->second.sensitivityIds;
+    }
+
+    std::vector<double> getScopeSensitivityValues(ScopeId scopeId) const {
+        auto it = scopeData_.find(scopeId);
+        if (it == scopeData_.end()) return {};
+        return it->second.sensitivityValues;
+    }
+
+    // ───────────────────────────────────────────────────────────────────
+    // Read-back: per-pack trade group
+    // ───────────────────────────────────────────────────────────────────
+
+    std::vector<int64_t> getTradePackIds() const {
+        std::vector<int64_t> result;
+        for (const auto& kv : tradeGroupData_) {
+            result.push_back(kv.first);
+        }
+        std::sort(result.begin(), result.end());
+        return result;
+    }
+
+    std::vector<TradeId> getTradeIds(int64_t packId) const {
+        auto it = tradeGroupData_.find(packId);
+        if (it == tradeGroupData_.end()) return {};
+        return it->second.tradeIds;
+    }
+
+    std::vector<double> getTradeNpvs(int64_t packId) const {
+        auto it = tradeGroupData_.find(packId);
+        if (it == tradeGroupData_.end()) return {};
+        return it->second.npvs;
+    }
+
+    std::vector<BucketId> getTradeBucketIds(int64_t packId) const {
+        auto it = tradeGroupData_.find(packId);
+        if (it == tradeGroupData_.end()) return {};
+        return it->second.bucketIds;
+    }
+
+    std::vector<double> getTradeBucketedSensitivities(int64_t packId) const {
+        auto it = tradeGroupData_.find(packId);
+        if (it == tradeGroupData_.end()) return {};
+        return it->second.bucketedSensitivities;
+    }
+
+    size_t getTradeBucketedSensitivityCols(int64_t packId) const {
+        auto it = tradeGroupData_.find(packId);
+        if (it == tradeGroupData_.end()) return 0;
+        return it->second.bucketIds.size();
+    }
+
+    bool hasTradeSensitivities(int64_t packId) const {
+        auto it = tradeGroupData_.find(packId);
+        if (it == tradeGroupData_.end()) return false;
+        return !it->second.sensitivityIds.empty();
+    }
+
+    std::vector<SensitivityId> getTradeSensitivityIds(int64_t packId) const {
+        auto it = tradeGroupData_.find(packId);
+        if (it == tradeGroupData_.end()) return {};
+        return it->second.sensitivityIds;
+    }
+
+    std::vector<double> getTradeSensitivities(int64_t packId) const {
+        auto it = tradeGroupData_.find(packId);
+        if (it == tradeGroupData_.end()) return {};
+        return it->second.sensitivities;
+    }
+
+    // ───────────────────────────────────────────────────────────────────
+    // Read-back: trade pack registration mapping
+    // ───────────────────────────────────────────────────────────────────
+
+    std::vector<int64_t> getRegisteredPackIds() const {
+        std::vector<int64_t> result;
+        for (const auto& kv : registeredPacks_) {
+            result.push_back(kv.first);
+        }
+        std::sort(result.begin(), result.end());
+        return result;
+    }
+
+    std::vector<TradeId> getRegisteredPackTradeIds(int64_t packId) const {
+        auto it = registeredPacks_.find(packId);
+        if (it == registeredPacks_.end()) return {};
+        return it->second;
+    }
+
+    int64_t getTradePackId(TradeId tradeId) const {
+        auto it = tradeToPackMapping_.find(tradeId);
+        if (it == tradeToPackMapping_.end())
+            throw std::runtime_error("InMemoryResultStorage::getTradePackId: trade not registered");
+        return it->second.first;
+    }
+
+    int32_t getTradeIndexInPack(TradeId tradeId) const {
+        auto it = tradeToPackMapping_.find(tradeId);
+        if (it == tradeToPackMapping_.end())
+            throw std::runtime_error("InMemoryResultStorage::getTradeIndexInPack: trade not registered");
+        return it->second.second;
+    }
+
+    // ───────────────────────────────────────────────────────────────────
+    // Query
+    // ───────────────────────────────────────────────────────────────────
+
+    std::vector<ScopeId> getStoredScopeIds() const {
+        std::vector<ScopeId> result;
+        for (const auto& kv : scopeData_) {
+            result.push_back(kv.first);
+        }
+        std::sort(result.begin(), result.end());
+        return result;
+    }
+
+private:
+    struct ScopeData {
+        double npv = 0.0;
+        std::vector<BucketId> bucketIds;
+        std::vector<double> bucketValues;
+        std::vector<SensitivityId> sensitivityIds;
+        std::vector<double> sensitivityValues;
+    };
+    struct TradeGroupData {
+        std::vector<TradeId> tradeIds;
+        std::vector<double> npvs;
+        std::vector<BucketId> bucketIds;
+        std::vector<double> bucketedSensitivities;     // row-major matrix
+        std::vector<SensitivityId> sensitivityIds;
+        std::vector<double> sensitivities;             // row-major matrix
+    };
+    int64_t calculationId_ = 0;
+    int64_t calcStartMs_ = 0;
+    int64_t pricingEndMs_ = 0;
+    std::unordered_map<ScopeId, ScopeData> scopeData_;
+    std::unordered_map<int64_t, TradeGroupData> tradeGroupData_;
+
+    // Trade pack registration mapping (persisted across calculations)
+    std::unordered_map<int64_t, std::vector<TradeId>> registeredPacks_;
+    std::unordered_map<TradeId, std::pair<int64_t, int32_t>> tradeToPackMapping_;
+
+    // Name metadata
+    std::unordered_map<ScopeId, std::string> scopeNames_;
+    std::unordered_map<BucketId, std::string> bucketNames_;
+    std::unordered_map<SensitivityId, std::string> sensitivityNames_;
+    std::unordered_map<TradeId, std::string> tradeNames_;
+    std::unordered_map<TradeId, std::vector<ScopeId>> tradeScopes_;
+};
+
+} // namespace aadc_liverisk

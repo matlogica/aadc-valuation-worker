@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AADC LiveRisk Dashboard</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace; background: #1a1a2e; color: #e0e0e0; padding: 16px; }
+  h1 { font-size: 1.4em; color: #00d4ff; margin-bottom: 8px; }
+
+  .status-bar {
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+    padding: 8px 12px; background: #16213e; border-radius: 6px; margin-bottom: 16px;
+    font-size: 0.85em;
+  }
+  .status-bar .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  .dot.ok { background: #00e676; }
+  .dot.err { background: #ff5252; }
+  .status-bar label { cursor: pointer; user-select: none; }
+
+  .section { margin-bottom: 24px; }
+  .section-header {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 8px;
+  }
+  .section-header h2 { font-size: 1.1em; color: #7ec8e3; }
+
+  button {
+    background: #0f3460; color: #e0e0e0; border: 1px solid #1a5276;
+    padding: 4px 12px; border-radius: 4px; cursor: pointer; font-size: 0.82em;
+  }
+  button:hover { background: #1a5276; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 0.85em; }
+  th { background: #0f3460; color: #7ec8e3; text-align: right; padding: 6px 10px; border-bottom: 2px solid #1a5276; white-space: nowrap; }
+  th:first-child { text-align: left; }
+  td { padding: 6px 10px; text-align: right; border-bottom: 1px solid #16213e; font-family: "SF Mono", "Fira Code", monospace; }
+  td:first-child { text-align: left; color: #a0d2db; }
+  tr.scope-row { cursor: pointer; }
+  tr.scope-row:hover { background: #16213e; }
+  tr.scope-row.selected { background: #1a3a5c; }
+  .neg { color: #ff5252; }
+  .pos { color: #69f0ae; }
+
+  .trade-section { margin-top: 8px; padding: 8px; background: #0d1b30; border-radius: 4px; border-left: 3px solid #7ec8e3; }
+  .trade-section h3 { font-size: 0.95em; color: #7ec8e3; margin-bottom: 6px; }
+
+  .scope-tag { display: inline-block; background: #1a5276; color: #a0d2db; font-size: 0.75em; padding: 1px 6px; border-radius: 3px; margin-right: 3px; }
+
+  .empty { color: #666; font-style: italic; padding: 20px; text-align: center; }
+
+  #timingBar {
+    display: flex; align-items: center; gap: 0; flex-wrap: wrap;
+    padding: 6px 12px; background: #16213e; border-radius: 6px; margin-bottom: 12px;
+    font-size: 0.78em; font-family: "SF Mono", "Fira Code", monospace; min-height: 28px;
+  }
+  .timing-seg {
+    display: inline-flex; align-items: center; padding: 2px 10px; color: #fff; white-space: nowrap;
+  }
+  .timing-total {
+    margin-left: 12px; color: #a0d2db; font-weight: bold;
+  }
+
+  #log { font-size: 0.75em; color: #666; max-height: 80px; overflow-y: auto; padding: 4px; }
+</style>
+</head>
+<body>
+
+<h1>AADC LiveRisk Dashboard</h1>
+
+<div class="status-bar">
+  <span>Connection: <span class="dot" id="connDot"></span> <span id="connText">disconnected</span></span>
+  <span>Calc ID: <strong id="calcId">&mdash;</strong></span>
+  <span>Updated: <strong id="lastUpdate">&mdash;</strong></span>
+  <span>
+    <label><input type="checkbox" id="autoRefresh" checked> Auto-refresh (5s)</label>
+  </span>
+</div>
+
+<div id="timingBar">Latency: waiting for data...</div>
+
+<div class="section">
+  <div class="section-header">
+    <h2>Scope Summary</h2>
+    <button id="refreshBtn">Refresh</button>
+  </div>
+  <div id="scopeContainer"><p class="empty">No data yet. Waiting for Hazelcast updates...</p></div>
+</div>
+
+<div class="section" id="tradeSection" style="display:none">
+  <div class="trade-section">
+    <h3 id="tradeHeader">Trades</h3>
+    <div id="tradeContainer"></div>
+  </div>
+</div>
+
+<div id="log"></div>
+
+<script>
+(function() {
+  // State
+  let scopeData = null;
+  let nameMap = null;  // {buckets: {id: name}, scopes: {id: name}}
+  let selectedScope = null;
+  let ws = null;
+  let autoRefreshTimer = null;
+
+  const $ = id => document.getElementById(id);
+
+  function log(msg) {
+    const el = $('log');
+    const line = document.createElement('div');
+    line.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+    el.appendChild(line);
+    el.scrollTop = el.scrollHeight;
+  }
+
+  function fmtNum(v, decimals) {
+    if (v == null) return '\u2014';
+    decimals = decimals != null ? decimals : 2;
+    return v.toLocaleString('en-US', {minimumFractionDigits: decimals, maximumFractionDigits: decimals});
+  }
+
+  function numCell(td, v) {
+    td.textContent = fmtNum(v);
+    td.className = v < 0 ? 'neg' : (v > 0 ? 'pos' : '');
+  }
+
+  // Resolve bucket name from nameMap or bucket entry
+  function bucketLabel(bid, entry) {
+    if (entry && entry.name) return entry.name;
+    if (nameMap && nameMap.buckets && nameMap.buckets[String(bid)]) return nameMap.buckets[String(bid)];
+    return 'Bucket:' + bid;
+  }
+
+  // Resolve scope name
+  function scopeLabel(sid) {
+    if (nameMap && nameMap.scopes && nameMap.scopes[String(sid)]) return nameMap.scopes[String(sid)];
+    return 'Scope ' + sid;
+  }
+
+  // Discover all unique bucket IDs across scopes
+  function collectBucketIds(scopes) {
+    const ids = new Set();
+    for (const s of scopes) {
+      if (s.buckets) {
+        for (const b of s.buckets) ids.add(b.id);
+      }
+    }
+    return Array.from(ids).sort((a, b) => a - b);
+  }
+
+  function renderScopes(data) {
+    scopeData = data;
+    if (data.names) nameMap = data.names;
+    const scopes = data.scopes || [];
+    $('calcId').textContent = data.calculationId != null ? data.calculationId : '\u2014';
+    $('lastUpdate').textContent = new Date().toLocaleTimeString();
+
+    if (scopes.length === 0) {
+      $('scopeContainer').innerHTML = '<p class="empty">No scopes found in Hazelcast map.</p>';
+      return;
+    }
+
+    const bucketIds = collectBucketIds(scopes);
+
+    const table = document.createElement('table');
+    // Header
+    const thead = document.createElement('thead');
+    const hr = document.createElement('tr');
+    hr.innerHTML = '<th>Scope</th><th>NPV</th>';
+    for (const bid of bucketIds) {
+      const th = document.createElement('th');
+      // Find a bucket entry for this id to get its name
+      let label = bucketLabel(bid, null);
+      for (const s of scopes) {
+        if (s.buckets) {
+          const found = s.buckets.find(b => b.id === bid);
+          if (found) { label = bucketLabel(bid, found); break; }
+        }
+      }
+      th.textContent = label;
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    // Body
+    const tbody = document.createElement('tbody');
+    for (const s of scopes) {
+      const tr = document.createElement('tr');
+      tr.className = 'scope-row' + (selectedScope === s.scopeId ? ' selected' : '');
+
+      const tdId = document.createElement('td');
+      tdId.textContent = s.name ? s.name + ' (' + s.scopeId + ')' : scopeLabel(s.scopeId);
+      tr.appendChild(tdId);
+
+      const tdNpv = document.createElement('td');
+      numCell(tdNpv, s.npv);
+      tr.appendChild(tdNpv);
+
+      // Bucket values
+      const bucketMap = {};
+      if (s.buckets) {
+        for (const b of s.buckets) bucketMap[b.id] = b.value;
+      }
+      for (const bid of bucketIds) {
+        const td = document.createElement('td');
+        const val = bucketMap[bid];
+        numCell(td, val != null ? val : 0);
+        tr.appendChild(td);
+      }
+
+      tr.addEventListener('click', () => onScopeClick(s.scopeId));
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+
+    $('scopeContainer').innerHTML = '';
+    $('scopeContainer').appendChild(table);
+  }
+
+  async function onScopeClick(scopeId) {
+    selectedScope = scopeId;
+    // Re-render scopes to update selected highlight
+    if (scopeData) renderScopes(scopeData);
+
+    $('tradeSection').style.display = '';
+    $('tradeHeader').textContent = 'Loading trades for ' + scopeLabel(scopeId) + '...';
+    $('tradeContainer').innerHTML = '';
+
+    try {
+      const resp = await fetch('/api/trades?scope=' + scopeId);
+      const data = await resp.json();
+      renderTrades(data, scopeId);
+    } catch (e) {
+      $('tradeContainer').innerHTML = '<p class="empty">Error loading trades: ' + e.message + '</p>';
+    }
+  }
+
+  function renderTrades(data, scopeId) {
+    // Scope-filtered: flat list in data.trades
+    const trades = data.trades || [];
+    if (trades.length === 0) {
+      $('tradeHeader').textContent = 'Trades \u2014 ' + scopeLabel(scopeId) + ' (no trades)';
+      $('tradeContainer').innerHTML = '<p class="empty">No trades found for this scope.</p>';
+      return;
+    }
+
+    $('tradeHeader').textContent = 'Trades \u2014 ' + scopeLabel(scopeId) + ' (' + trades.length + ' trades)';
+    $('tradeContainer').innerHTML = '';
+
+    // Collect bucket IDs from trades
+    const bucketIds = new Set();
+    for (const t of trades) {
+      if (t.buckets) {
+        for (const b of t.buckets) bucketIds.add(b.id);
+      }
+    }
+    const sortedBids = Array.from(bucketIds).sort((a, b) => a - b);
+
+    const table = document.createElement('table');
+    const thead = document.createElement('thead');
+    const hr = document.createElement('tr');
+    hr.innerHTML = '<th>Trade</th><th>NPV</th><th>Scopes</th>';
+    for (const bid of sortedBids) {
+      const th = document.createElement('th');
+      let label = bucketLabel(bid, null);
+      for (const t of trades) {
+        if (t.buckets) {
+          const found = t.buckets.find(b => b.id === bid);
+          if (found) { label = bucketLabel(bid, found); break; }
+        }
+      }
+      th.textContent = label;
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    const tbody = document.createElement('tbody');
+    for (const t of trades) {
+      const tr = document.createElement('tr');
+
+      // Trade name/ID
+      const tdName = document.createElement('td');
+      tdName.textContent = t.name ? t.name : String(t.tradeId);
+      tr.appendChild(tdName);
+
+      // NPV
+      const tdNpv = document.createElement('td');
+      numCell(tdNpv, t.npv);
+      tr.appendChild(tdNpv);
+
+      // Scopes column
+      const tdScopes = document.createElement('td');
+      tdScopes.style.textAlign = 'left';
+      const scopeNames = t.scopes || [];
+      for (const sn of scopeNames) {
+        const tag = document.createElement('span');
+        tag.className = 'scope-tag';
+        tag.textContent = sn;
+        tdScopes.appendChild(tag);
+      }
+      tr.appendChild(tdScopes);
+
+      // Bucket values
+      const bucketMap = {};
+      if (t.buckets) {
+        for (const b of t.buckets) bucketMap[b.id] = b.value;
+      }
+      for (const bid of sortedBids) {
+        const td = document.createElement('td');
+        const val = bucketMap[bid];
+        numCell(td, val != null ? val : 0);
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    $('tradeContainer').appendChild(table);
+  }
+
+  function renderTimings(t, wsReceiveMs) {
+    const bar = $('timingBar');
+    if (!t.calcStartMs || !t.pricingEndMs || !t.pushEndMs) {
+      bar.textContent = 'Latency: incomplete data';
+      return;
+    }
+    const pricing = t.pricingEndMs - t.calcStartMs;
+    const push = t.pushEndMs - t.pricingEndMs;
+    const pull = (t.pullEndMs || t.pushEndMs) - t.pushEndMs;
+    const wsTime = wsReceiveMs - (t.wsSendMs || wsReceiveMs);
+    const total = wsReceiveMs - t.calcStartMs;
+
+    const segments = [
+      { label: 'Pricing', ms: pricing, color: '#1e88e5' },
+      { label: 'HC Push', ms: push, color: '#43a047' },
+      { label: 'HC Pull', ms: pull, color: '#fb8c00' },
+      { label: 'WS', ms: wsTime, color: '#8e24aa' },
+    ];
+
+    bar.innerHTML = '';
+    for (const seg of segments) {
+      const span = document.createElement('span');
+      span.className = 'timing-seg';
+      span.style.background = seg.color;
+      span.textContent = seg.label + ': ' + seg.ms + 'ms';
+      bar.appendChild(span);
+    }
+    const totalSpan = document.createElement('span');
+    totalSpan.className = 'timing-total';
+    totalSpan.textContent = 'Total: ' + total + 'ms';
+    bar.appendChild(totalSpan);
+  }
+
+  // WebSocket connection with auto-reconnect
+  function connectWs() {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = proto + '//' + location.host + '/ws';
+    ws = new WebSocket(url);
+
+    ws.onopen = () => {
+      $('connDot').className = 'dot ok';
+      $('connText').textContent = 'connected';
+      log('WebSocket connected');
+    };
+
+    ws.onmessage = (event) => {
+      const wsReceiveMs = Date.now();
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.type === 'update' && msg.data) {
+          renderScopes(msg.data);
+          if (msg.timings) renderTimings(msg.timings, wsReceiveMs);
+          log('Live update received (calcId=' + (msg.data.calculationId || '?') + ')');
+        }
+      } catch (e) {
+        log('Parse error: ' + e.message);
+      }
+    };
+
+    ws.onclose = () => {
+      $('connDot').className = 'dot err';
+      $('connText').textContent = 'disconnected';
+      log('WebSocket disconnected, reconnecting in 3s...');
+      setTimeout(connectWs, 3000);
+    };
+
+    ws.onerror = () => {
+      ws.close();
+    };
+  }
+
+  // Manual refresh via REST
+  async function manualRefresh() {
+    try {
+      const resp = await fetch('/api/scopes');
+      const data = await resp.json();
+      renderScopes(data);
+      log('Manual refresh OK');
+    } catch (e) {
+      log('Refresh error: ' + e.message);
+    }
+  }
+
+  // Auto-refresh timer (fallback for when WS is down)
+  function startAutoRefresh() {
+    stopAutoRefresh();
+    if ($('autoRefresh').checked) {
+      autoRefreshTimer = setInterval(manualRefresh, 5000);
+    }
+  }
+
+  function stopAutoRefresh() {
+    if (autoRefreshTimer) {
+      clearInterval(autoRefreshTimer);
+      autoRefreshTimer = null;
+    }
+  }
+
+  // Init
+  $('refreshBtn').addEventListener('click', manualRefresh);
+  $('autoRefresh').addEventListener('change', () => {
+    if ($('autoRefresh').checked) startAutoRefresh();
+    else stopAutoRefresh();
+  });
+
+  connectWs();
+  startAutoRefresh();
+})();
+</script>
+</body>
+</html>
