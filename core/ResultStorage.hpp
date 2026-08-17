@@ -96,6 +96,57 @@ public:
         (void)scopeNames; (void)bucketNames; (void)sensitivityNames;
         (void)tradeNames; (void)tradeScopes;
     }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Cashflows
+    //
+    // Split STATIC-once / NUMERIC-per-tick, the same way storeNameMappings is
+    // split from the hot sensitivity stores. Per-flow metadata never changes
+    // between ticks -- only the amounts move -- so pushing strings every tick
+    // would transmit identical bytes and dominate the wire.
+    // ═══════════════════════════════════════════════════════════════════════
+
+    //! STATIC. Called ONCE per kernel pack, at registration.
+    /*! backendId/backendVersion identify which flow-type VOCABULARY these rows
+     *  speak: types are backend-bound, so a consumer must know whose strings it
+     *  is looking at, and neither ORE nor rateslib treats its type set as a
+     *  stability contract. */
+    virtual void registerCashflowSchema(
+        int64_t packId,
+        const std::vector<FlowId>&  flowIds,
+        const std::vector<TradeId>& tradeIds,
+        const std::vector<int32_t>& legOrdinals,
+        const std::vector<int32_t>& sequenceNos,
+        const std::vector<int32_t>& payDateSerials,
+        const std::vector<int32_t>& flowTypeIdx,
+        const std::vector<int32_t>& currencyIdx,
+        const std::vector<std::string>& flowTypeDict,
+        const std::vector<std::string>& currencyDict,
+        const std::string& backendId,
+        const std::string& backendVersion
+    ) {
+        (void)packId; (void)flowIds; (void)tradeIds; (void)legOrdinals;
+        (void)sequenceNos; (void)payDateSerials; (void)flowTypeIdx; (void)currencyIdx;
+        (void)flowTypeDict; (void)currencyDict; (void)backendId; (void)backendVersion;
+    }
+
+    //! HOT, PerFlow only. Three float64 vectors. No strings, no ids.
+    virtual void storeCashflowValues(
+        int64_t packId,
+        const std::vector<double>& amounts,
+        const std::vector<double>& presentValues,
+        const std::vector<double>& presentValuesBase
+    ) {
+        (void)packId; (void)amounts; (void)presentValues; (void)presentValuesBase;
+    }
+
+    //! HOT and small -- the fast-path payload.
+    virtual void storeCashflowAggregates(
+        ScopeId scopeId,
+        const std::vector<CashflowAggregate>& aggregates
+    ) {
+        (void)scopeId; (void)aggregates;
+    }
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -370,7 +421,70 @@ public:
         return result;
     }
 
+    // ── Cashflows ──────────────────────────────────────────────────────
+    void registerCashflowSchema(
+        int64_t packId, const std::vector<FlowId>& flowIds,
+        const std::vector<TradeId>& tradeIds, const std::vector<int32_t>& legOrdinals,
+        const std::vector<int32_t>& sequenceNos, const std::vector<int32_t>& payDateSerials,
+        const std::vector<int32_t>& flowTypeIdx, const std::vector<int32_t>& currencyIdx,
+        const std::vector<std::string>& flowTypeDict,
+        const std::vector<std::string>& currencyDict,
+        const std::string& backendId, const std::string& backendVersion) override {
+        auto& sc = cashflowSchema_[packId];
+        sc.flowIds=flowIds; sc.tradeIds=tradeIds; sc.legOrdinals=legOrdinals;
+        sc.sequenceNos=sequenceNos; sc.payDateSerials=payDateSerials;
+        sc.flowTypeIdx=flowTypeIdx; sc.currencyIdx=currencyIdx;
+        sc.flowTypeDict=flowTypeDict; sc.currencyDict=currencyDict;
+        sc.backendId=backendId; sc.backendVersion=backendVersion;
+        ++schemaPushCount_;
+    }
+    void storeCashflowValues(int64_t packId, const std::vector<double>& a,
+                             const std::vector<double>& pv,
+                             const std::vector<double>& pvb) override {
+        auto& v = cashflowValues_[packId];
+        v.amounts=a; v.presentValues=pv; v.presentValuesBase=pvb;
+        ++valuePushCount_;
+    }
+    void storeCashflowAggregates(ScopeId scopeId,
+                                 const std::vector<CashflowAggregate>& aggs) override {
+        cashflowAggregates_[scopeId] = aggs; ++aggregatePushCount_;
+    }
+
+    std::vector<CashflowAggregate> getCashflowAggregates(ScopeId s) const {
+        auto it = cashflowAggregates_.find(s);
+        return it==cashflowAggregates_.end() ? std::vector<CashflowAggregate>{} : it->second;
+    }
+    std::vector<double> getCashflowValues(int64_t packId, FlowAmountField f) const {
+        auto it = cashflowValues_.find(packId);
+        if (it == cashflowValues_.end()) return {};
+        switch (f) {
+        case FlowAmountField::Amount:       return it->second.amounts;
+        case FlowAmountField::PresentValue: return it->second.presentValues;
+        default:                            return it->second.presentValuesBase;
+        }
+    }
+    std::string getCashflowBackendId(int64_t packId) const {
+        auto it = cashflowSchema_.find(packId);
+        return it==cashflowSchema_.end() ? std::string() : it->second.backendId;
+    }
+    //! The schema must be pushed ONCE per pack, never per tick.
+    int64_t schemaPushCount()    const { return schemaPushCount_; }
+    int64_t valuePushCount()     const { return valuePushCount_; }
+    int64_t aggregatePushCount() const { return aggregatePushCount_; }
+
 private:
+    struct CashflowSchema {
+        std::vector<FlowId> flowIds; std::vector<TradeId> tradeIds;
+        std::vector<int32_t> legOrdinals, sequenceNos, payDateSerials, flowTypeIdx, currencyIdx;
+        std::vector<std::string> flowTypeDict, currencyDict;
+        std::string backendId, backendVersion;
+    };
+    struct CashflowValues { std::vector<double> amounts, presentValues, presentValuesBase; };
+    std::unordered_map<int64_t, CashflowSchema> cashflowSchema_;
+    std::unordered_map<int64_t, CashflowValues> cashflowValues_;
+    std::unordered_map<ScopeId, std::vector<CashflowAggregate>> cashflowAggregates_;
+    int64_t schemaPushCount_ = 0, valuePushCount_ = 0, aggregatePushCount_ = 0;
+
     struct ScopeData {
         double npv = 0.0;
         std::vector<BucketId> bucketIds;

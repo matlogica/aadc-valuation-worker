@@ -14,6 +14,8 @@
 #include <gtest/gtest.h>
 #include <cmath>
 #include <memory>
+#include "CashflowWire.hpp"
+#include <map>
 
 using namespace aadc_liverisk;
 using namespace aadc_liverisk::mock;
@@ -340,4 +342,93 @@ TEST(ResultStorageTestSuite, ResultStorageTradePackMapping) {
     EXPECT_EQ(packIds2.size(), 2u);
     EXPECT_EQ(storage2->getTradePackId(tids2[0]), 1);
     EXPECT_EQ(storage2->getTradeIndexInPack(tids2[0]), 0);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Cashflow wire format (core/CashflowWire.hpp)
+//
+// HazelcastResultStorage cannot be compiled here -- BUILD_HAZELCAST defaults
+// OFF and hazelcast-cpp-client is not vendored -- so the ENCODING is separated
+// from the client call and tested directly. The byte layout is the part that
+// can be silently wrong; the map put is not.
+// ═══════════════════════════════════════════════════════════════════════════
+
+TEST(CashflowWire, FixedWidthColumnRoundTrips) {
+    std::vector<double> v{1.5, -2.25, 0.0, 1e300};
+    auto buf = aadc_liverisk::wire::encodeColumn(v);
+    // int32 count prefix + payload, tightly packed
+    EXPECT_EQ(buf.size(), sizeof(int32_t) + v.size() * sizeof(double));
+    EXPECT_EQ(aadc_liverisk::wire::decodeColumn<double>(buf), v);
+}
+
+TEST(CashflowWire, EmptyColumnIsCountZeroNotEmptyBuffer) {
+    auto buf = aadc_liverisk::wire::encodeColumn(std::vector<int32_t>{});
+    EXPECT_EQ(buf.size(), sizeof(int32_t));   // a reader must see "0 rows", not EOF
+    EXPECT_TRUE(aadc_liverisk::wire::decodeColumn<int32_t>(buf).empty());
+}
+
+TEST(CashflowWire, TruncatedBufferRefusedRatherThanGuessed) {
+    auto buf = aadc_liverisk::wire::encodeColumn(std::vector<double>{1.0, 2.0, 3.0});
+    buf.resize(buf.size() - 4);               // lose part of the last element
+    EXPECT_TRUE(aadc_liverisk::wire::decodeColumn<double>(buf).empty())
+        << "a short read must fail closed, not return a partial column";
+}
+
+TEST(CashflowWire, StrongIdsTravelAsInt64) {
+    std::vector<aadc_liverisk::FlowId> ids{
+        aadc_liverisk::FlowId(0), aadc_liverisk::FlowId(7), aadc_liverisk::FlowId(1'000'000)};
+    auto raw = aadc_liverisk::wire::decodeColumn<int64_t>(
+        aadc_liverisk::wire::encodeIdColumn(ids));
+    ASSERT_EQ(raw.size(), 3u);
+    EXPECT_EQ(raw[0], 0);
+    EXPECT_EQ(raw[1], 7);
+    EXPECT_EQ(raw[2], 1'000'000);
+}
+
+TEST(CashflowWire, StringColumnIsJsonAndEscapes) {
+    auto buf = aadc_liverisk::wire::encodeStringColumn({"Interest", "Notional (units)", "a\"b\\c"});
+    std::string s(buf.begin(), buf.end());
+    EXPECT_EQ(s.front(), '[');
+    EXPECT_EQ(s.back(), ']');
+    EXPECT_NE(s.find("\"Notional (units)\""), std::string::npos);
+    EXPECT_NE(s.find("a\\\"b\\\\c"), std::string::npos) << "quotes and backslashes must escape";
+}
+
+TEST(CashflowWire, AggregatesEncodeColumnWise) {
+    std::vector<aadc_liverisk::CashflowAggregate> aggs(2);
+    aggs[0].payDateSerial = 45000; aggs[0].inflowAmount = 100.0;
+    aggs[0].outflowAmount = -25.0; aggs[0].presentValueBase = 70.0;
+    aggs[0].inflowCount = 1; aggs[0].flowType = "Interest"; aggs[0].currency = "EUR";
+    aggs[1].payDateSerial = 45365; aggs[1].outflowAmount = -50.0;
+    aggs[1].presentValueBase = -48.0; aggs[1].outflowCount = 2;
+    aggs[1].flowType = "Notional"; aggs[1].currency = "USD";
+
+    std::map<std::string, std::vector<char>> cols;
+    for (auto& [k, v] : aadc_liverisk::wire::encodeAggregates(aggs)) cols[k] = v;
+
+    // One entry PER COLUMN -- an Arrow-IPC consumer maps these 1:1.
+    EXPECT_EQ(cols.size(), 9u);
+    auto dates = aadc_liverisk::wire::decodeColumn<int32_t>(cols["payDateSerial"]);
+    ASSERT_EQ(dates.size(), 2u);
+    EXPECT_EQ(dates[0], 45000);
+
+    // Gross stays split -- the sink must not net it on the way out.
+    auto in  = aadc_liverisk::wire::decodeColumn<double>(cols["inflowAmount"]);
+    auto out = aadc_liverisk::wire::decodeColumn<double>(cols["outflowAmount"]);
+    EXPECT_DOUBLE_EQ(in[0], 100.0);
+    EXPECT_DOUBLE_EQ(out[0], -25.0);
+    EXPECT_DOUBLE_EQ(in[1], 0.0);
+
+    std::string ft(cols["flowType"].begin(), cols["flowType"].end());
+    EXPECT_EQ(ft, "[\"Interest\",\"Notional\"]");
+}
+
+TEST(CashflowWire, KeysSeparateSchemaFromValues) {
+    namespace w = aadc_liverisk::wire;
+    // Static and hot payloads must not collide: the schema is written once and
+    // must survive every subsequent per-tick value write.
+    EXPECT_NE(w::schemaKey(0, w::col::kPayDate), w::valuesKey(0, w::col::kPayDate));
+    EXPECT_EQ(w::schemaKey(3, "x"), "Cashflow:3:schema:x");
+    EXPECT_EQ(w::valuesKey(3, "x"), "Cashflow:3:values:x");
+    EXPECT_EQ(w::aggregateKey(2, "y"), "Scope:2:cashflowagg:y");
 }

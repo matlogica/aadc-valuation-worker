@@ -1138,3 +1138,253 @@ TEST(AADCMockPricingWorkerTest, TradeLevelRiskWithBuckets) {
         }
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Cashflow report
+//
+// The mock synthesises flows that decompose its own pricing exactly, so
+// sum(flow PV) == trade NPV is a real conformance check, not a tautology.
+// Flow amounts are marked as AADC OUTPUTS, so a market tick refreshes them
+// from the replay with no re-pricing -- that is what CashflowTickRefresh tests.
+// ═══════════════════════════════════════════════════════════════════════════
+
+namespace {
+std::shared_ptr<AADCMockValuationWorker> makeCashflowWorker(ScopeId& scope,
+                                                            std::vector<TradeId>& ids) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_shared<AADCMockValuationWorker>(config);
+    auto o = w->kernelRecorder().options();
+    o.recordCashflows = true;                 // RECORD-TIME switch, before addTrades
+    w->kernelRecorder().setOptions(o);
+    scope = w->registerAggregationScope("DESK");
+    ids = w->addTrades("T1:Swap:1000000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029;"
+                       "T2:FxFwd:500000:1.08:USD-SOFR:EURUSD:15-Jan-2024:14-Jan-2025;"
+                       "T3:Bond:2000000:0.04:USD-SOFR::15-Jan-2024:13-Jan-2029",
+                       {scope});
+    return w;
+}
+} // namespace
+
+TEST(CashflowTest, FlowsAreRecordedAndMarked) {
+    ScopeId scope; std::vector<TradeId> ids;
+    auto w = makeCashflowWorker(scope, ids);
+    EXPECT_GT(w->cashflowCount(), 0u);
+    EXPECT_TRUE(w->cashflowCapabilities().markableFlows);
+    EXPECT_EQ(w->cashflowCapabilities().backendId, "mock");
+}
+
+TEST(CashflowTest, SumOfFlowPvEqualsTradeNpv) {
+    ScopeId scope; std::vector<TradeId> ids;
+    auto w = makeCashflowWorker(scope, ids);
+    CalculateOptions o; o.cashflowDetail = CashflowDetail::PerFlow;
+    w->calculate(o);
+    for (TradeId t : ids) {
+        auto flows = w->getFlowsForTrade(t);
+        ASSERT_FALSE(flows.empty());
+        double sum = 0.0;
+        for (FlowId f : flows) sum += w->getFlowValue(f, FlowAmountField::PresentValueBase);
+        EXPECT_NEAR(sum, w->getPrice(t), 1e-6)
+            << "flow decomposition must reproduce the trade NPV";
+    }
+}
+
+TEST(CashflowTest, ScopeAggregateEqualsSumOfFlows) {
+    ScopeId scope; std::vector<TradeId> ids;
+    auto w = makeCashflowWorker(scope, ids);
+    CalculateOptions o; o.cashflowDetail = CashflowDetail::PerFlow;
+    w->calculate(o);
+    double perFlow = 0.0;
+    for (TradeId t : ids)
+        for (FlowId f : w->getFlowsForTrade(t))
+            perFlow += w->getFlowValue(f, FlowAmountField::PresentValueBase);
+    EXPECT_NEAR(w->getCashflowPvBaseByScope(scope), perFlow, 1e-6);
+    EXPECT_NEAR(w->getCashflowPvBaseByScope(scope), w->getPriceByScope(scope), 1e-6);
+}
+
+TEST(CashflowTest, TickRefreshesFlowsFromReplay) {
+    ScopeId scope; std::vector<TradeId> ids;
+    auto w = makeCashflowWorker(scope, ids);
+    CalculateOptions o; o.cashflowDetail = CashflowDetail::ScopeOnly;
+    w->calculate(o);
+    const double before = w->getCashflowPvBaseByScope(scope);
+
+    // Bump the market: flows must move, and must still tie to NPV.
+    auto mids = w->getMarketInputIds();
+    auto vals = w->getMarketData();
+    for (auto& v : vals) v += 0.001;
+    w->updateMarketData(mids, vals);
+    w->calculate(o);
+    const double after = w->getCashflowPvBaseByScope(scope);
+
+    EXPECT_NE(before, after) << "flows must refresh on a market tick";
+    EXPECT_NEAR(after, w->getPriceByScope(scope), 1e-6)
+        << "refreshed flows must still reconcile to NPV";
+}
+
+TEST(CashflowTest, PerFlowAccessorsRequirePerFlowDetail) {
+    ScopeId scope; std::vector<TradeId> ids;
+    auto w = makeCashflowWorker(scope, ids);
+    CalculateOptions o; o.cashflowDetail = CashflowDetail::ScopeOnly;
+    w->calculate(o);
+    EXPECT_THROW(w->getFlowValues(FlowAmountField::PresentValueBase), std::runtime_error);
+    // ...but aggregates work at either detail level.
+    EXPECT_NO_THROW(w->getCashflowAggregates());
+}
+
+TEST(CashflowTest, FlowTypesAreBackendBound) {
+    ScopeId scope; std::vector<TradeId> ids;
+    auto w = makeCashflowWorker(scope, ids);
+    CalculateOptions o; o.cashflowDetail = CashflowDetail::ScopeOnly;
+    w->calculate(o);
+    std::set<std::string> types;
+    for (const auto& a : w->getCashflowAggregates()) types.insert(a.flowType);
+    // The mock's own vocabulary -- deliberately shares no string with ORE or
+    // rateslib. The worker groups them without interpreting them.
+    EXPECT_TRUE(types.count("FixedCoupon"));
+    EXPECT_TRUE(types.count("Redemption"));
+    EXPECT_FALSE(types.count("Interest"));      // ORE's word
+    EXPECT_FALSE(types.count("FixedPeriod"));   // rateslib's word
+}
+
+TEST(CashflowTest, CancellationDropsFlowsFromAggregate) {
+    ScopeId scope; std::vector<TradeId> ids;
+    auto w = makeCashflowWorker(scope, ids);
+    CalculateOptions o; o.cashflowDetail = CashflowDetail::ScopeOnly;
+    w->calculate(o);
+    const double npv0 = w->getPriceByScope(scope), cf0 = w->getCashflowPvBaseByScope(scope);
+    w->cancelTrades({ids[0]});
+    w->calculate(o);
+    // The cashflow view and the NPV view must never disagree about a cancellation.
+    EXPECT_NEAR(w->getPriceByScope(scope) - npv0,
+                w->getCashflowPvBaseByScope(scope) - cf0, 1e-6);
+}
+
+TEST(CashflowTest, SchemaPushedOncePerPackNotPerTick) {
+    ScopeId scope; std::vector<TradeId> ids;
+    auto store = std::make_shared<InMemoryResultStorage>();
+    auto config = std::make_shared<MockConfig>(); config->build();
+    auto w = std::make_shared<AADCMockValuationWorker>(config);
+    auto o = w->kernelRecorder().options();
+    o.recordCashflows = true; w->kernelRecorder().setOptions(o);
+    w->setResultStorage(store);                       // BEFORE addTrades
+    scope = w->registerAggregationScope("DESK");
+    ids = w->addTrades("T1:Swap:1000000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope});
+
+    // NB: calculate() AUTO-STORES when a result storage is set (see the
+    // `if (resultStorage_) storeResults(options)` tail of calculate). Calling
+    // storeResults explicitly as well would double every push.
+    CalculateOptions c; c.cashflowDetail = CashflowDetail::ScopeOnly; c.storeCashflows = true;
+    for (int i = 0; i < 5; ++i) w->calculate(c);
+
+    EXPECT_EQ(store->schemaPushCount(), 1) << "static schema must not leak into the tick loop";
+    // One aggregate push per TARGET SCOPE per calculate; targetScopes defaults
+    // to every registered scope, so scale the expectation rather than assume one.
+    const int64_t nScopes = static_cast<int64_t>(w->getAllScopeIds().size());
+    EXPECT_EQ(store->aggregatePushCount(), 5 * nScopes);
+    EXPECT_EQ(store->valuePushCount(), 0) << "ScopeOnly must not serialise per-flow vectors";
+    EXPECT_EQ(store->getCashflowBackendId(0), "mock");
+}
+
+TEST(CashflowTest, ScopeAggregateCarriesPayDate) {
+    ScopeId scope; std::vector<TradeId> ids;
+    auto w = makeCashflowWorker(scope, ids);
+    CalculateOptions o; o.cashflowDetail = CashflowDetail::ScopeOnly;
+    w->calculate(o);
+
+    // Default grouping keeps the flow's own pay date, so the fast path is
+    // already a ladder at native granularity -- no PerFlow needed to build one.
+    auto aggs = w->getCashflowAggregates();
+    std::set<int32_t> dates;
+    for (const auto& a : aggs) { EXPECT_NE(a.payDateSerial, 0); dates.insert(a.payDateSerial); }
+    EXPECT_GT(dates.size(), 1u) << "a cashflow report must resolve flows in time";
+
+    // Downstream ladder: sum adjacent dates into whatever pillars are wanted.
+    double ladderTotal = 0.0;
+    for (const auto& a : aggs) ladderTotal += a.presentValueBase;
+    EXPECT_NEAR(ladderTotal, w->getPriceByScope(scope), 1e-6);
+
+    // Collapsing time is still available for a pure by-type PV summary.
+    CashflowAggregationSpec flat; flat.byPayDate = false;
+    auto collapsed = w->getCashflowAggregates(flat);
+    EXPECT_LT(collapsed.size(), aggs.size());
+    double flatTotal = 0.0;
+    for (const auto& a : collapsed) { EXPECT_EQ(a.payDateSerial, 0); flatTotal += a.presentValueBase; }
+    EXPECT_NEAR(flatTotal, ladderTotal, 1e-6) << "collapsing time must not change the total";
+}
+
+TEST(CashflowTest, GrossInflowOutflowSurvivesBucketing) {
+    ScopeId scope; std::vector<TradeId> ids;
+    auto w = makeCashflowWorker(scope, ids);
+    CalculateOptions o; o.cashflowDetail = CashflowDetail::ScopeOnly;
+    w->calculate(o);
+    auto aggs = w->getCashflowAggregates();
+
+    // Both directions must actually occur, or the test proves nothing.
+    double grossIn = 0.0, grossOut = 0.0;
+    for (const auto& a : aggs) { grossIn += a.inflowAmount; grossOut += a.outflowAmount; }
+    EXPECT_GT(grossIn, 0.0);
+    EXPECT_LT(grossOut, 0.0) << "sign convention: pay is negative";
+
+    // Net is derivable, and reconciles to NPV.
+    double net = 0.0;
+    for (const auto& a : aggs) net += a.presentValueBase;
+    EXPECT_NEAR(net, w->getPriceByScope(scope), 1e-6);
+
+    // THE POINT: gross survives an arbitrary downstream bucketing, because the
+    // split happened at the flow. Bucket every date into one bucket -- the
+    // most aggressive collapse possible -- and gross must be unchanged.
+    double bIn = 0.0, bOut = 0.0;
+    std::map<std::string, std::pair<double,double>> byCcy;   // a coarser ladder
+    for (const auto& a : aggs) {
+        bIn += a.inflowAmount; bOut += a.outflowAmount;
+        byCcy[a.currency].first  += a.inflowAmount;
+        byCcy[a.currency].second += a.outflowAmount;
+    }
+    EXPECT_NEAR(bIn, grossIn, 1e-9);
+    EXPECT_NEAR(bOut, grossOut, 1e-9);
+    double ccyIn = 0.0; for (auto& kv : byCcy) ccyIn += kv.second.first;
+    EXPECT_NEAR(ccyIn, grossIn, 1e-9) << "gross must be associative under re-bucketing";
+
+    // Counts split too, and add back up.
+    int64_t nIn = 0, nOut = 0;
+    for (const auto& a : aggs) { nIn += a.inflowCount; nOut += a.outflowCount; }
+    EXPECT_EQ(nIn + nOut, static_cast<int64_t>(w->cashflowCount()));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// The plugin seam itself. These are compile-time assertions: a backend that
+// does not satisfy the contract must fail to build, with a readable error,
+// rather than compile and then write the wrong accumulator slots.
+// ═══════════════════════════════════════════════════════════════════════════
+namespace {
+struct NotABackend {                       // missing readFlowValue + capabilities
+    std::vector<int> cashflow_meta;
+};
+static_assert(CashflowBackend<AADCMockKernel>,
+              "the mock must satisfy the cashflow backend contract");
+static_assert(!CashflowBackend<NotABackend>,
+              "an incomplete backend must be REJECTED at compile time");
+// Layout is owned by the contract, never by a backend.
+static_assert(kCashflowAccSlots == 4 && kCashflowCountSlots == 2,
+              "accumulator layout changed -- bump kCashflowContractVersion");
+} // namespace
+
+TEST(CashflowBackendSeam, WorkerOwnsAccumulationNotTheBackend) {
+    ScopeId scope; std::vector<TradeId> ids;
+    auto w = makeCashflowWorker(scope, ids);
+    CalculateOptions o; o.cashflowDetail = CashflowDetail::ScopeOnly;
+    w->calculate(o);
+
+    // The backend supplies only readFlowValue(); the shared accumulator in
+    // core/CashflowBackend.hpp does the grouping, the sign split and the slot
+    // arithmetic. Same numbers as when each backend hand-rolled it.
+    double in = 0.0, out = 0.0, net = 0.0;
+    for (const auto& a : w->getCashflowAggregates()) {
+        in += a.inflowAmount; out += a.outflowAmount; net += a.presentValueBase;
+    }
+    EXPECT_GT(in, 0.0);
+    EXPECT_LT(out, 0.0);
+    EXPECT_NEAR(net, w->getPriceByScope(scope), 1e-6);
+    EXPECT_EQ(w->cashflowCapabilities().backendId, "mock");
+}

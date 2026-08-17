@@ -9,6 +9,7 @@
 #ifndef AADC_LIVERISK_COMMON_TYPES_HPP
 #define AADC_LIVERISK_COMMON_TYPES_HPP
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -65,6 +66,16 @@ struct BucketId {
     bool operator<(const BucketId& o) const { return value < o.value; }
 };
 
+//! Identifies one cashflow row.
+struct FlowId {
+    int64_t value = -1;
+    explicit FlowId(int64_t v) : value(v) {}
+    FlowId() = default;
+    bool operator==(const FlowId& o) const { return value == o.value; }
+    bool operator!=(const FlowId& o) const { return value != o.value; }
+    bool operator<(const FlowId& o)  const { return value <  o.value; }
+};
+
 } // namespace aadc_liverisk
 
 // Hash specializations (must be in namespace std)
@@ -96,6 +107,12 @@ template<> struct hash<aadc_liverisk::SensitivityId> {
 
 template<> struct hash<aadc_liverisk::BucketId> {
     size_t operator()(const aadc_liverisk::BucketId& id) const noexcept {
+        return hash<int64_t>{}(id.value);
+    }
+};
+
+template<> struct hash<aadc_liverisk::FlowId> {
+    size_t operator()(const aadc_liverisk::FlowId& id) const noexcept {
         return hash<int64_t>{}(id.value);
     }
 };
@@ -183,6 +200,190 @@ struct BucketInfo {
 // ═══════════════════════════════════════════════════════════════════════════
 
 //! Options for calculate() controlling pricing vs risk, scope filtering, and trade-level caching
+// ═══════════════════════════════════════════════════════════════════════════
+// Cashflows
+//
+// FLOW AMOUNTS ARE MARKED AS AADC OUTPUTS -- but they are NOT differentiated.
+// Those are different things and the distinction is the whole design:
+//   * markAsOutput() puts the amount in the workspace, so a tick re-reads it
+//     from the REPLAY instead of re-pricing the trade. That is why flows are
+//     nearly free once recorded.
+//   * The reverse pass never SEEDS a flow output (runReverse seeds trade NPVs
+//     only), so reverse cost is unchanged and no per-flow sensitivities exist.
+//     Per-flow risk would be O(flows) reverse sweeps and is not offered.
+// Never markAsInput() a flow amount: it is a FUNCTION of market inputs, and
+// marking it as an input would disconnect it from its producers.
+//
+// A backend with no AD (rateslib flattens its cashflow frame to float64) leaves
+// outputIndex[f] = -1 and fills recordingValue[f] -- the same path a passive
+// amount already takes. No separate mechanism.
+//
+// FLOW TYPES ARE BACKEND-BOUND. The worker interns them and groups by them;
+// it never interprets them. Backends legitimately differ in granularity (ORE
+// distinguishes Interest / Inflation / Index / BMAaverage; rateslib emits
+// FixedPeriod / FloatPeriod / Cashflow / MtmCashflow) and flattening the finer
+// one onto a common enum would destroy information. Mapping to a house
+// taxonomy is a CONSUMER concern, done once with full knowledge of the backend.
+//
+// SIGN CONVENTION, mandated: every amount is signed from the PORTFOLIO's
+// perspective -- receive positive, pay negative. A scope total is then a plain
+// sum, and `sum(flow PV base) == trade NPV` holds by construction. The adapter
+// normalises; consumers must not second-guess signs per backend.
+// ═══════════════════════════════════════════════════════════════════════════
+
+//! Which differentiable amount of a cashflow. Indexes FlowMeta::outputIndex.
+enum class FlowAmountField : uint8_t {
+    Amount           = 0,   //!< undiscounted, flow currency
+    PresentValue     = 1,   //!< discounted, flow currency
+    PresentValueBase = 2    //!< base currency - the only field summable across currencies
+};
+inline constexpr size_t kNumFlowAmountFields = 3;
+
+//! Bitmask selecting which amounts a backend marks as outputs.
+inline constexpr uint8_t FlowFieldAmount           = 1u << 0;
+inline constexpr uint8_t FlowFieldPresentValue     = 1u << 1;
+inline constexpr uint8_t FlowFieldPresentValueBase = 1u << 2;
+inline constexpr uint8_t FlowFieldsDefault =
+    FlowFieldAmount | FlowFieldPresentValue | FlowFieldPresentValueBase;
+
+//! Which optional fields a row actually carries.
+/*! A presence bit, not a sentinel: rateslib has no fixing date at all, and NaN
+ *  collides with a genuine NaN. Absent means absent. */
+enum FlowFieldPresence : uint32_t {
+    HasAmount         = 1u << 0,
+    HasPresentValue   = 1u << 1,
+    HasPvBase         = 1u << 2,
+    HasDiscountFactor = 1u << 3,
+    HasFxRate         = 1u << 4,
+    HasNotional       = 1u << 5,
+    HasCoupon         = 1u << 6,
+    HasAccrual        = 1u << 7,
+    HasAccrualDates   = 1u << 8,
+    HasFixingDate     = 1u << 9
+};
+
+//! How much cashflow detail each calculate() produces.
+/*! ScopeOnly is the FAST PATH: values are read and accumulated in one fused
+ *  pass with no per-flow vector allocated. PerFlow materialises per-flow
+ *  vectors for drill-down -- slower by an allocation and a copy, never by
+ *  another revaluation. */
+enum class CashflowDetail : uint8_t {
+    None      = 0,
+    ScopeOnly = 1,
+    PerFlow   = 2
+};
+
+//! What a backend supplies, so a consumer discovers rather than infers.
+struct CashflowCapabilities {
+    //! Can flow amounts be marked as AADC outputs (read from replay)?
+    //! False => every outputIndex is -1 and values come from recordingValue,
+    //! i.e. the report is only as fresh as the last backend recompute.
+    bool markableFlows       = false;
+    uint32_t alwaysPresent   = 0;     //!< FlowFieldPresence bits guaranteed on every row
+    std::string backendId;            //!< "ore" / "rateslib" / "mock"
+    std::string backendVersion;       //!< the flow-type vocabulary is NOT a stability contract
+};
+
+//! One cashflow row. Dates are serial numbers so this header stays free of any
+//! pricing library's date type.
+struct FlowMeta {
+    FlowId  flowId;
+    TradeId tradeId;
+
+    //! Stable 0-based leg index assigned by the adapter -- the sort key.
+    int32_t legOrdinal = 0;
+    //! Interned backend leg label ("leg1" in rateslib, the leg number in ORE).
+    int32_t legLabelIdx = -1;
+    //! Backend's own within-leg sequence, preserved so a row can be matched
+    //! against the backend's native report.
+    int32_t sequenceNo = 0;
+
+    int32_t payDateSerial      = 0;
+    int32_t accrualStartSerial = 0;
+    int32_t accrualEndSerial   = 0;
+    int32_t fixingDateSerial   = 0;
+
+    int32_t flowTypeIdx = -1;   //!< index into CashflowRegistry::flowTypes() - BACKEND's string
+    int32_t currencyIdx = -1;
+    int32_t tradeTypeIdx = -1;
+
+    uint32_t present = 0;       //!< FlowFieldPresence bits
+
+    double recordingDiscountFactor  = 0.0;
+    double recordingFxRateLocalBase = 1.0;
+    double recordingNotional        = 0.0;
+    double recordingCoupon          = 0.0;
+    double recordingAccrual         = 0.0;
+
+    size_t kernelIndex = 0;
+    //! Row index within that kernel's cashflow_meta -- the key the backend
+    //! seam (readFlowValue) is addressed by.
+    size_t rowInKernel = 0;
+    //! Index into kernel->cashflow_outputs per field, or -1 when the amount was
+    //! not marked -- passive at record time, or a backend that cannot mark at
+    //! all. Then recordingValue[f] is the answer.
+    std::array<int32_t, kNumFlowAmountFields> outputIndex{{-1, -1, -1}};
+    std::array<double,  kNumFlowAmountFields> recordingValue{{0.0, 0.0, 0.0}};
+
+    //! Backend-specific columns the common core does not model (rateslib's
+    //! Collateral/Spread/Convention, ORE's cap/floor strikes and vols).
+    //! Interned, so the hot path stays int32.
+    std::vector<int32_t> extraKeyIdx;
+    std::vector<int32_t> extraValueIdx;
+};
+
+//! One aggregated group. flowType is the BACKEND's string, verbatim.
+struct CashflowAggregate {
+    ScopeId     scopeId;
+    std::string flowType;
+    std::string currency;
+    //! The flow's own pay date (serial), or 0 when byPayDate was off.
+    //! This is the flow's DATA, not a bucket: consumers sum adjacent dates into
+    //! whatever pillar ladder they use. Keeping it here is what lets the FAST
+    //! path feed a ladder at all -- without it, a ladder would require PerFlow.
+    int32_t     payDateSerial = 0;
+    // GROSS on the CASH column only; NET on the value columns.
+    //
+    // Gross is split by sign AT THE FLOW, never after netting: +100M in and
+    // -100M out on the same day net to zero, and that zero is precisely the
+    // settlement requirement a liquidity ladder exists to show. Split first and
+    // gross stays associative under any later re-bucketing.
+    //
+    // Gross earns its place only on the undiscounted amount, because that is
+    // the funding number. There is no comparable use for a gross PRESENT VALUE
+    // -- a valuation is netted by definition -- so the value columns are stored
+    // net. A consumer who genuinely needs gross PV must use CashflowDetail
+    // PerFlow; that is a deliberate trade, not an oversight.
+    double  inflowAmount  = 0.0, outflowAmount = 0.0;  //!< undiscounted, GROSS
+    double  presentValue     = 0.0;                    //!< flow ccy, NET
+    double  presentValueBase = 0.0;                    //!< base ccy, NET
+    int64_t inflowCount   = 0,   outflowCount  = 0;
+
+    //! Net cash. Sign convention: receive positive, pay negative.
+    double  amount()    const { return inflowAmount + outflowAmount; }
+    int64_t flowCount() const { return inflowCount + outflowCount; }
+    bool        mixedCurrency    = false; //!< amount/PV are NaN: not summable across ccy
+    bool        partialCoverage  = false; //!< some rows lacked a summed field
+};
+
+//! Grouping dimensions. Scope is the dimension the worker ADDS.
+/*! Grouping is by the flow's OWN pay date, never by configured buckets: pillar
+ *  edges and cumulative forms are a reporting convention and stay downstream.
+ *  Native-date granularity is the finest thing the worker can offer without
+ *  adopting someone's ladder, and it is enough for any downstream bucketing. */
+struct CashflowAggregationSpec {
+    bool byScope    = true;
+    bool byFlowType = true;   //!< backend's raw string, opaque to the worker
+    bool byCurrency = true;
+    //! Group by the flow's own pay date. ON by default: an undiscounted Amount
+    //! summed across all time is not a meaningful number, and a time-collapsed
+    //! cashflow report cannot be turned into a ladder downstream. Turn OFF for
+    //! a pure by-type PV summary, where collapsing time IS legitimate.
+    bool byPayDate  = true;
+    std::vector<ScopeId> scopeIds;   //!< empty = all scopes
+    bool applyTradeWeights = true;
+};
+
 struct CalculateOptions {
     bool computeRisk = false;              //!< Run reverse pass for scope-level sensitivities
     bool tradeLevelRisk = false;           //!< Run reverse pass for per-trade sensitivities
@@ -190,6 +391,11 @@ struct CalculateOptions {
     bool storeSensitivities = false;       //!< Store per-input sensitivities to ResultStorage (not just bucketed)
     int64_t calculationId = 0;             //!< User-provided calculation update ID, passed to ResultStorage
     std::vector<ScopeId> scopeIds;         //!< Empty = all scopes
+
+    //! How much cashflow detail to compute. ScopeOnly is the tick-loop setting.
+    CashflowDetail cashflowDetail = CashflowDetail::None;
+    //! Push the computed cashflow detail to ResultStorage.
+    bool storeCashflows = false;
 };
 
 } // namespace aadc_liverisk
