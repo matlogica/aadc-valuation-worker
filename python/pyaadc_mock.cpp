@@ -10,6 +10,13 @@
  *   that carry type info while supporting all numpy operations.
  */
 
+// NG port: skip icomplexNG.h. Its inline operator== composes two iboolNG with
+// `&&`, which needs iboolNG::operator bool — deliberately deleted unless
+// AADCNG_ALLOW_TO_PASSIVE_BOOL is set. The bindings do not use complex<idouble>,
+// so suppress the header by pre-defining its include guard. The ORE bindings
+// carry the identical workaround.
+#define AADCNG_ICOMPLEX_NG_H
+
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <pybind11/numpy.h>

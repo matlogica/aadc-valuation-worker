@@ -16,9 +16,7 @@
 #include "MockConfig.hpp"
 #include "../core/AADCPricingWorkerT.hpp"
 
-#include <aadc/idouble.h>
-#include <aadc/aadc.h>
-#include <aadc/computeblocks/KernelRunner.hpp>
+#include <aadcNG/aadcNG.h>
 
 #include <cmath>
 #include <cstdint>
@@ -30,6 +28,11 @@
 #include <vector>
 
 namespace aadc_liverisk {
+
+// NG port: the 1.x SDK exposed the active double as `idouble`; in aadc-ng the
+// type is `idoubleNG`. Alias once here so the mock pricing math below reads
+// unchanged. This is a rename, not a compatibility shim.
+using idouble = idoubleNG;
 namespace mock {
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -130,14 +133,16 @@ struct AADCMockTrade {
 // ═══════════════════════════════════════════════════════════════════════════
 
 struct AADCMockKernel {
-    // Real AADC objects
-    std::shared_ptr<aadc::AADCFunctions<__m256d>> aadcFunc;
-    std::shared_ptr<aadc::AADCWorkSpace<__m256d>> workspace;
-    std::shared_ptr<aadc::KernelRunner> kernelRunner;
+    // Real AADC objects.
+    // NG port: AADCFunctions is no longer templated on an mm element type, and
+    // issue #332 removed KernelRunner — AADCFunctions is itself the replay
+    // drive and the per-block state it used to hold now lives on the workspace.
+    std::shared_ptr<aadcNG::AADCFunctions> aadcFunc;
+    std::shared_ptr<aadcNG::AADCWorkSpace<aadcNG::AADCScalarF64>> workspace;
 
     // AADC references for inputs/outputs
-    std::vector<aadc::AADCArgument> inputArgs;
-    std::vector<aadc::AADCResult> outputResults;
+    std::vector<aadcNG::AADCArgument> inputArgs;
+    std::vector<aadcNG::AADCResult> outputResults;
 
     // Template-compatible interface fields (same as MockKernel)
     std::vector<std::pair<std::string, double>> market_inputs;
@@ -165,61 +170,92 @@ struct AADCMockKernel {
     //! Set all inputs to their recording values
     void setRecordingValues() {
         for (size_t i = 0; i < inputArgs.size(); ++i) {
-            workspace->valp(inputArgs[i])[0] = recording_market_input_values[i];
+            workspace->setVal(inputArgs[i], recording_market_input_values[i]);
         }
     }
 
     //! Set a market input value in the AADC workspace
     void setInputValue(size_t index, double value) {
         if (index < inputArgs.size()) {
-            workspace->valp(inputArgs[index])[0] = value;
+            // NG port: valp() is a dirty-ledger-UNTRACKED write and returns a
+            // view at the workspace's natural width. setVal() is the write route.
+            workspace->setVal(inputArgs[index], value);
         }
     }
 
     //! Run AADC forward pass and return weighted NPVs
     std::vector<double> runForward() {
-        kernelRunner->forward();
+        aadcFunc->forward(*workspace);
 
         std::vector<double> results;
         results.reserve(outputResults.size());
 
         for (size_t i = 0; i < outputResults.size(); ++i) {
-            double npv = workspace->valp(outputResults[i])[0];
             double weight = (i < trade_weights.size()) ? trade_weights[i] : 1.0;
-            results.push_back(npv * weight);
+            results.push_back(readOutput(i) * weight);
         }
 
         return results;
     }
 
+    //! Read one marked output out of the current workspace.
+    /*! NG port: val(), not valp(). val() resolves frozen cells, constants-pool
+     *  c-refs and ordinary slots in one place (workspace.h:1138-1143); valp()
+     *  throws on a frozen handle and is the dirty-ledger-untracked write route.
+     *
+     *  No bank guard: a fully-passive output interns as a bank-0 c-ref whose
+     *  value is still readable. bankHasDiff() is false there, so guarding on it
+     *  would silently replace the constant with 0.0. */
+    double readOutput(size_t i) const {
+        if (i >= outputResults.size()) return 0.0;
+        return workspace->val(outputResults[i]);
+    }
+
     //! Run AADC reverse pass with explicit output seeds (for scope-level sensitivities)
     void runReverse(const std::vector<double>& outputSeeds) {
+        // NG port, two changes here:
+        //  1. Seeding an output whose bank has no adjoint plane (a passive
+        //     c-ref) means writing through a nullptr from diffp(). Skip it —
+        //     nothing is downstream of a constant anyway.
+        //  2. The reverse walk is FLAG-GATED: a raw `diffp(out)[0] = seed`
+        //     writes the plane but leaves the live bit clear, so the walker
+        //     treats the slot as unseeded. setDiff() writes value AND bit.
+        aadcFunc->forward(*workspace);
         workspace->resetDiff();
         for (size_t i = 0; i < outputResults.size(); ++i) {
             double seed = (i < outputSeeds.size()) ? outputSeeds[i] : 0.0;
-            workspace->diffp(outputResults[i])[0] = seed;
+            const auto& h = outputResults[i];
+            if (!aadcNG::detail::bankHasDiff(static_cast<uint8_t>(h.varIdx() & 0xFu))) continue;
+            workspace->setDiff(h, seed);
         }
-        kernelRunner->reverse();
+        aadcFunc->reverse(*workspace);
     }
 
     //! Run AADC reverse pass (for sensitivity computation)
     void runReverse() {
-        // Reset all adjoints
+        aadcFunc->forward(*workspace);
         workspace->resetDiff();
 
-        // Seed output adjoints with trade weights
+        // Seed output adjoints with trade weights (same bank guard as above).
         for (size_t i = 0; i < outputResults.size(); ++i) {
             double weight = (i < trade_weights.size()) ? trade_weights[i] : 1.0;
-            workspace->diffp(outputResults[i])[0] = weight;
+            const auto& h = outputResults[i];
+            if (!aadcNG::detail::bankHasDiff(static_cast<uint8_t>(h.varIdx() & 0xFu))) continue;
+            workspace->setDiff(h, weight);
         }
 
-        kernelRunner->reverse();
+        aadcFunc->reverse(*workspace);
     }
 
     //! Get sensitivity of outputs w.r.t. a market input (after runReverse)
     double getSensitivity(size_t inputIndex) const {
         if (inputIndex >= inputArgs.size()) return 0.0;
-        return workspace->diffp(inputArgs[inputIndex])[0];
+        // Same per-bank contract as the seeding loops: an input with no adjoint
+        // plane has no sensitivity to report, which is 0.0, not a crash.
+        const auto& h = inputArgs[inputIndex];
+        if (!aadcNG::detail::bankHasDiff(static_cast<uint8_t>(h.varIdx() & 0xFu))) return 0.0;
+        if (const double* dp = workspace->diffp(h)) return dp[0];
+        return 0.0;
     }
 };
 
@@ -331,7 +367,8 @@ public:
         size_t idx = inputIdoubles_.size();
 
         inputIdoubles_.push_back(std::make_unique<idouble>(dfValue));
-        auto arg = inputIdoubles_.back()->markAsInput(name);
+        // NG port: markAsInput() takes no name — the name lives in inputs_.
+        auto arg = inputIdoubles_.back()->markAsInput();
         inputs_.push_back({name, arg});
         inputValues_.push_back(dfValue);
         inputTimes_.push_back(yearFrac);
@@ -356,7 +393,7 @@ public:
         size_t idx = inputIdoubles_.size();
 
         inputIdoubles_.push_back(std::make_unique<idouble>(spot));
-        auto arg = inputIdoubles_.back()->markAsInput(name);
+        auto arg = inputIdoubles_.back()->markAsInput();
         inputs_.push_back({name, arg});
         inputValues_.push_back(spot);
         inputTimes_.push_back(0.0);
@@ -378,7 +415,7 @@ public:
     }
 
     size_t inputCount() const { return inputs_.size(); }
-    const std::vector<std::pair<std::string, aadc::AADCArgument>>& inputs() const { return inputs_; }
+    const std::vector<std::pair<std::string, aadcNG::AADCArgument>>& inputs() const { return inputs_; }
     const std::vector<double>& inputValues() const { return inputValues_; }
     const std::vector<double>& inputTimes() const { return inputTimes_; }
     const std::vector<MarketInputType>& inputTypes() const { return inputTypes_; }
@@ -389,7 +426,7 @@ private:
     std::map<std::string, double> fxRates_;
 
     std::vector<std::unique_ptr<idouble>> inputIdoubles_;
-    std::vector<std::pair<std::string, aadc::AADCArgument>> inputs_;
+    std::vector<std::pair<std::string, aadcNG::AADCArgument>> inputs_;
     std::vector<double> inputValues_;
     std::vector<double> inputTimes_;
     std::vector<MarketInputType> inputTypes_;
@@ -467,15 +504,16 @@ public:
         market.setFxRate("USDJPY", 150.0);
 
         // ── Phase 2: Start AADC recording ────────────────────────────
-        auto aadcFunc = std::make_shared<aadc::AADCFunctions<__m256d>>();
+        auto aadcFunc = std::make_shared<aadcNG::AADCFunctions>();
         aadcFunc->startRecording();
 
         // ── Phase 3: Price each trade (registers inputs via market) ─
         for (const auto& [tradeId, trade] : parser.trades()) {
             idouble npv = mockPriceTrade(*trade, market);
 
-            auto npvResult = npv.markAsOutput(tradeId);
-            double npvVal = aadc::value(npv);
+            // NG port: markAsOutput() takes no name; the id is kept alongside.
+            auto npvResult = npv.markAsOutput();
+            double npvVal = npv.val;
 
             kernel->trade_outputs.push_back({tradeId, npvVal});
             kernel->outputResults.push_back(npvResult);
@@ -502,11 +540,9 @@ public:
         }
 
         auto workspace = aadcFunc->createWorkSpace();
-        auto runner = std::make_shared<aadc::KernelRunner>(aadcFunc, workspace);
 
         kernel->aadcFunc = aadcFunc;
         kernel->workspace = workspace;
-        kernel->kernelRunner = runner;
 
         if (options_.verbose) {
             std::cout << options_.context << ": Recorded AADC kernel with "
