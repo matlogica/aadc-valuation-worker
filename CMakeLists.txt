@@ -16,7 +16,7 @@ cmake_minimum_required(VERSION 3.16)
 project(AADCValuationWorker VERSION 1.0.0 LANGUAGES CXX)
 
 # C++17 required for std::optional, structured bindings, etc.
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -36,40 +36,75 @@ else()
     option(BUILD_VALUATION_PYTHON "Build Python bindings" OFF)
 endif()
 
-# ─── AADC SDK ────────────────────────────────────────────────────────────────
-# Discovery order:
-#   1. 3rdparty/aadc/ (populated by get_dependencies.sh)
-#   2. AADC_ROOT environment variable / cache variable
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/aadc/include")
-    set(AADC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/aadc" CACHE PATH "AADC SDK root")
-elseif(NOT AADC_ROOT)
-    set(AADC_ROOT "$ENV{AADC_ROOT}" CACHE PATH "AADC SDK root")
-endif()
+# ─── AADC-NG ─────────────────────────────────────────────────────────────────
+# NG port: this project used the AADC 1.x SDK (a downloaded binary drop, see
+# get_dependencies.sh). It now builds against aadc-ng, a C++20 SOURCE tree.
+#
+# Two discovery paths, in priority order (approach taken from the
+# port-to-aadc-ng branch, which handled the customer case this branch missed):
+#
+#   1. find_package(aadcNG CONFIG) -- picks up the aadcNG::aadc-ng IMPORTED
+#      target from a release tarball. Customer recipe:
+#          cmake .. -DCMAKE_PREFIX_PATH=/path/to/aadc-ng-release
+#
+#   2. Dev-tree probe via AADCNG_ROOT / AADCNG_LIB_DIR -- the in-place
+#      developer workflow, aadc-ng built at <root>/build-shared-cxx20/.
+#
+# The guard below tests BOTH aadcNG_FOUND and the imported target, and that is
+# load-bearing: a dev BUILD TREE does export an aadcNGConfig.cmake but does NOT
+# export aadcNG::aadc-ng, so a naive aadcNG_FOUND check would skip the fallback
+# and then fail to link. Measured, not assumed.
 
-if(NOT EXISTS "${AADC_ROOT}/include")
-    message(FATAL_ERROR
-        "AADC SDK not found. Run ./get_dependencies.sh or set AADC_ROOT.\n"
-        "  Checked: ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/aadc/include\n"
-        "  AADC_ROOT: ${AADC_ROOT}")
-endif()
+find_package(aadcNG CONFIG QUIET)
 
-if(NOT TARGET aadc)
-    add_library(aadc INTERFACE)
-    target_include_directories(aadc INTERFACE ${AADC_ROOT}/include)
-    if(WIN32)
-        find_library(AADC_LIB NAMES
-            aadc-avx2-mt-vc143-x64-MD
-            aadc-avx2-mt-vc142-x64-MD
-            aadc-avx2-mt-vc143-x64-MT
-            aadc-avx2-mt-vc142-x64-MT
-            PATHS ${AADC_ROOT}/lib NO_DEFAULT_PATH)
-    else()
-        find_library(AADC_LIB NAMES aadc-avx2 PATHS ${AADC_ROOT}/lib NO_DEFAULT_PATH)
+if(aadcNG_FOUND AND TARGET aadcNG::aadc-ng)
+    message(STATUS "aadc-ng: via find_package (aadcNG_DIR=${aadcNG_DIR})")
+    if(NOT TARGET aadc)
+        # Target still named `aadc` so downstream target_link_libraries(... aadc)
+        # keeps working unedited.
+        add_library(aadc INTERFACE)
+        target_link_libraries(aadc INTERFACE aadcNG::aadc-ng)
+        target_compile_features(aadc INTERFACE cxx_std_20)
     endif()
-    if(NOT AADC_LIB)
-        message(FATAL_ERROR "AADC library not found in ${AADC_ROOT}/lib")
+else()
+    # ── Dev-tree fallback ────────────────────────────────────────────────────
+    if(NOT AADCNG_ROOT)
+        if(DEFINED ENV{AADCNG_ROOT})
+            set(AADCNG_ROOT "$ENV{AADCNG_ROOT}" CACHE PATH "aadc-ng source root")
+        else()
+            set(AADCNG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../aadc-ng" CACHE PATH "aadc-ng source root")
+        endif()
     endif()
-    target_link_libraries(aadc INTERFACE ${AADC_LIB})
+
+    if(NOT EXISTS "${AADCNG_ROOT}/include/aadcNG/aadcNG.h")
+        message(FATAL_ERROR
+            "aadc-ng not found.\n"
+            "  Release:   cmake .. -DCMAKE_PREFIX_PATH=/path/to/aadc-ng-release\n"
+            "  Dev tree:  cmake .. -DAADCNG_ROOT=/path/to/aadc-ng\n"
+            "  Looked for: ${AADCNG_ROOT}/include/aadcNG/aadcNG.h")
+    endif()
+
+    if(NOT AADCNG_LIB_DIR)
+        set(AADCNG_LIB_DIR "${AADCNG_ROOT}/build-shared-cxx20" CACHE PATH "aadc-ng build dir")
+    endif()
+
+    find_library(AADCNG_LIB NAMES aadc-ng
+        PATHS ${AADCNG_LIB_DIR} ${AADCNG_ROOT}/build ${AADCNG_ROOT}/lib NO_DEFAULT_PATH)
+    if(NOT AADCNG_LIB)
+        message(FATAL_ERROR
+            "libaadc-ng not found. Build aadc-ng first, or set -DAADCNG_LIB_DIR.\n"
+            "  Searched: ${AADCNG_LIB_DIR}")
+    endif()
+
+    message(STATUS "aadc-ng: dev tree ${AADCNG_ROOT}")
+    message(STATUS "aadc-ng lib: ${AADCNG_LIB}")
+
+    if(NOT TARGET aadc)
+        add_library(aadc INTERFACE)
+        target_include_directories(aadc INTERFACE ${AADCNG_ROOT}/include)
+        target_link_libraries(aadc INTERFACE ${AADCNG_LIB})
+        target_compile_features(aadc INTERFACE cxx_std_20)
+    endif()
 endif()
 
 # ─── Core library (header-only, depends on AADC) ────────────────────────────

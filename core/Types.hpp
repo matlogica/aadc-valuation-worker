@@ -9,7 +9,7 @@
 
 #include "CommonTypes.hpp"
 
-#include <aadc/aadc.h>
+#include <aadcNG/aadcNG.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -22,26 +22,33 @@ namespace aadc_liverisk {
 
 //! Market input reference at kernel level
 struct KernelMarketInput {
-    int64_t inputId;           //!< Consolidated input ID (not string)
-    aadc::AADCArgument arg;    //!< AADC workspace position
+    int64_t inputId;              //!< Consolidated input ID (not string)
+    aadcNG::AADCArgument arg;     //!< AADC workspace position
 };
 
 //! Trade output reference at kernel level
 struct KernelTradeOutput {
-    int64_t tradeId;           //!< Numeric trade ID
-    aadc::AADCResult result;   //!< AADC workspace position
+    int64_t tradeId;              //!< Numeric trade ID
+    aadcNG::AADCResult result;    //!< AADC workspace position
 };
 
 //! AADC computation kernel with market inputs and trade outputs
 struct AADCKernel {
-    //! Compiled AADC computation graph
-    std::shared_ptr<aadc::AADCFunctions<__m256d>> aadcFunc;
+    //! Recorded AADC computation graph.
+    //! NG port: AADCFunctions is no longer templated on an mm element type —
+    //! aadc-ng replay is scalar and the width lives in the workspace descriptor.
+    std::shared_ptr<aadcNG::AADCFunctions> aadcFunc;
 
-    //! Execution workspace
-    std::shared_ptr<aadc::AADCWorkSpace<__m256d>> workspace;
+    //! Execution workspace. The template parameter is a backend DESCRIPTOR,
+    //! not an element type; AADCScalarF64 is the scalar-f64 default that
+    //! AADCFunctions::createWorkSpace() hands back.
+    std::shared_ptr<aadcNG::AADCWorkSpace<aadcNG::AADCScalarF64>> workspace;
 
-    //! Kernel runner for forward/reverse passes
-    std::shared_ptr<aadc::KernelRunner> kernelRunner;
+    // NG port: aadc-ng issue #332 removed KernelRunner. AADCFunctions itself is
+    // the canonical replay drive — it walks the tape-owned ComputeBlock tree, so
+    // SPECIALIZED blocks still dispatch their strategy, and the per-block state
+    // the runner used to hold now lives on the WORKSPACE. Hence
+    // `aadcFunc->forward(*workspace)` rather than `kernelRunner->forward()`.
 
     //! Market inputs with int64_t IDs for fast lookup
     std::vector<KernelMarketInput> marketInputs;

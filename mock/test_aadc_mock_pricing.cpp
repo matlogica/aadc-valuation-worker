@@ -95,7 +95,9 @@ TEST(AADCMockPricingTest, Recording) {
     ASSERT_NE(kernel, nullptr);
     ASSERT_NE(kernel->aadcFunc, nullptr);
     ASSERT_NE(kernel->workspace, nullptr);
-    ASSERT_NE(kernel->kernelRunner, nullptr);
+    // NG port (#332): KernelRunner was removed; AADCFunctions is itself the
+    // replay drive and the workspace holds the per-block state.
+    ASSERT_NE(kernel->aadcFunc, nullptr);
 
     // 6 market inputs:
     //   T1 Swap registers DF at 1Y,2Y,3Y,4Y,5Y (5 unique DFs)
