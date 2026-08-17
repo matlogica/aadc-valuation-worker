@@ -13,8 +13,13 @@
 # CMake defaults AADCNG_ROOT to ../aadc-ng (the usual side-by-side checkout) and
 # AADCNG_LIB_DIR to $AADCNG_ROOT/build-shared-cxx20. aadc-ng requires C++20.
 #
-# What this script still does: initialise the pybind11 and googletest
-# submodules, which are public GitHub repos and need no credentials.
+# What this script still does: initialise the pybind11, googletest and
+# hazelcast-cpp-client submodules -- public GitHub repos, no credentials needed.
+#
+# hazelcast-cpp-client is only needed for -DBUILD_HAZELCAST=ON (default OFF). It
+# is pinned to a TAG rather than tracking a branch, so a fresh clone gets a
+# known-good client rather than whatever master happens to be. Building it also
+# needs Boost >= 1.71 with the thread/future components.
 
 set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,9 +28,10 @@ cd "$SCRIPT_DIR"
 echo "Initialising submodules (pybind11, googletest)..."
 git submodule update --init --depth 1
 
-for d in pybind11 googletest; do
+for d in pybind11 googletest hazelcast-cpp-client; do
     if [ -f "3rdparty/$d/CMakeLists.txt" ]; then
-        echo "  $d: OK"
+        ver="$(git -C "3rdparty/$d" describe --tags 2>/dev/null || echo detached)"
+        printf "  %-22s OK  (%s)\n" "$d" "$ver"
     else
         echo "  $d: MISSING — check network access to github.com" >&2
         exit 1
@@ -47,6 +53,10 @@ fi
 
 echo
 echo "Done. Build with:"
-echo "  mkdir -p build && cd build"
-echo "  cmake .. -G Ninja -DAADCNG_ROOT=$NG"
-echo "  ninja"
+echo "  cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=<sdk>"
+echo "  ninja -C build"
+echo
+echo "Hazelcast result sink is OFF by default. To build it:"
+echo "  cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=\"<sdk>;/opt/boost\" \\"
+echo "        -DBOOST_ROOT=/opt/boost -DBUILD_HAZELCAST=ON"
+echo "  (its integration tests additionally need a Hazelcast server on :5701)"

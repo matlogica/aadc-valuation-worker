@@ -29,12 +29,15 @@ Ported from the AADC 1.x SDK to **aadc-ng** (source tree, C++20). aadc-ng is
 not downloaded — point CMake at a checkout.
 
 ```
-./get_dependencies.sh    # init pybind11 + googletest submodules
+./get_dependencies.sh          # init pybind11 + googletest submodules
+./GET-SDK.sh                   # fetch the aadc-ng C++ SDK (default 2.3.0)
 mkdir build && cd build
-cmake .. -G Ninja -DAADCNG_ROOT=/path/to/aadc-ng   # defaults to ../aadc-ng
+cmake .. -G Ninja -DCMAKE_PREFIX_PATH=../../aadc-ng-sdk    # released SDK
+# or, against a source checkout:
+#   cmake .. -G Ninja -DAADCNG_ROOT=/path/to/aadc-ng
 ninja
 
-export LD_LIBRARY_PATH=/path/to/aadc-ng/build-shared-cxx20
+export LD_LIBRARY_PATH=../../aadc-ng-sdk/lib   # or <aadc-ng>/build-shared-cxx20
 
 # C++ tests
 ./mock/aadc-valuation-aadc-mock-test-suite       # 33 tests
@@ -43,6 +46,22 @@ export LD_LIBRARY_PATH=/path/to/aadc-ng/build-shared-cxx20
 # Python tests
 PYTHONPATH=build/python python3 -m pytest ../python/ -v   # 26 tests
 ```
+
+## Which aadc-ng artefact to build against
+
+Two different packages share the name and only one works for a C++ client:
+
+| package | contains | usable for C++? |
+|---|---|---|
+| generic `aadc-ng-sdk` | `include/aadcNG/*.h` (31), `lib/libaadc-ng.so`, `share/aadcNG/cmake/aadcNGConfig.cmake` | **yes** |
+| PyPI `aadc` wheel | Python module, runtime `.so`, one capsule header (`ng_capsule.h`) | **no** -- no C++ headers, no CMake config |
+
+The wheel's `ng_capsule.h` is the C API other *Python* extensions use (QuantLib-SWIG
+maps `Real` onto it); it is not the C++ surface. `GET-SDK.sh` fetches the right one.
+
+With the SDK, `find_package(aadcNG CONFIG)` finds `aadcNG::aadc-ng` and no paths
+need setting by hand. Note a dev BUILD TREE exports `aadcNGConfig.cmake` but NOT
+that imported target, which is why the CMake guard tests both.
 
 ## aadc-ng port notes
 
