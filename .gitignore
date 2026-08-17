@@ -12,3 +12,12 @@ __pycache__/
 CMakeUserPresets.json
 .vscode/
 .idea/
+
+.venv-jupyter/
+notebooks/*-run.ipynb
+
+3rdparty/hazelcast-cpp-client/build/
+build-hz/
+
+# Jupyter checkpoint copies: stale duplicates of the real notebook
+.ipynb_checkpoints/

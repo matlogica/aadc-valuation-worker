@@ -16,9 +16,7 @@
 #include "MockConfig.hpp"
 #include "../core/AADCPricingWorkerT.hpp"
 
-#include <aadc/idouble.h>
-#include <aadc/aadc.h>
-#include <aadc/computeblocks/KernelRunner.hpp>
+#include <aadcNG/aadcNG.h>
 
 #include <cmath>
 #include <cstdint>
@@ -30,6 +28,11 @@
 #include <vector>
 
 namespace aadc_liverisk {
+
+// NG port: the 1.x SDK exposed the active double as `idouble`; in aadc-ng the
+// type is `idoubleNG`. Alias once here so the mock pricing math below reads
+// unchanged. This is a rename, not a compatibility shim.
+using idouble = idoubleNG;
 namespace mock {
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -130,14 +133,16 @@ struct AADCMockTrade {
 // ═══════════════════════════════════════════════════════════════════════════
 
 struct AADCMockKernel {
-    // Real AADC objects
-    std::shared_ptr<aadc::AADCFunctions<__m256d>> aadcFunc;
-    std::shared_ptr<aadc::AADCWorkSpace<__m256d>> workspace;
-    std::shared_ptr<aadc::KernelRunner> kernelRunner;
+    // Real AADC objects.
+    // NG port: AADCFunctions is no longer templated on an mm element type, and
+    // issue #332 removed KernelRunner — AADCFunctions is itself the replay
+    // drive and the per-block state it used to hold now lives on the workspace.
+    std::shared_ptr<aadcNG::AADCFunctions> aadcFunc;
+    std::shared_ptr<aadcNG::AADCWorkSpace<aadcNG::AADCScalarF64>> workspace;
 
     // AADC references for inputs/outputs
-    std::vector<aadc::AADCArgument> inputArgs;
-    std::vector<aadc::AADCResult> outputResults;
+    std::vector<aadcNG::AADCArgument> inputArgs;
+    std::vector<aadcNG::AADCResult> outputResults;
 
     // Template-compatible interface fields (same as MockKernel)
     std::vector<std::pair<std::string, double>> market_inputs;
@@ -148,9 +153,78 @@ struct AADCMockKernel {
     std::vector<std::pair<std::string, double>> trade_outputs;
     std::vector<double> trade_weights;
 
+    // ── Cashflow report ──────────────────────────────────────────────────
+    // Flow amounts are marked as AADC OUTPUTS, so every market tick refreshes
+    // them from the REPLAY rather than re-pricing the trade. They are never
+    // SEEDED in the reverse pass, so reverse cost is unchanged and there are no
+    // per-flow sensitivities. Never markAsInput a flow amount.
+
+    //! Static per-row metadata, captured once at recording time.
+    struct RecordedCashflow {
+        std::string tradeId, tradeType, flowType, currency, baseCurrency, legLabel;
+        int32_t legOrdinal = 0, sequenceNo = 0;
+        int32_t payDateSerial = 0, accrualStartSerial = 0,
+                accrualEndSerial = 0, fixingDateSerial = 0;
+        uint32_t present = 0;
+        double recordingDiscountFactor = 0.0, recordingFxRateLocalBase = 1.0;
+        double recordingNotional = 0.0, recordingCoupon = 0.0, recordingAccrual = 0.0;
+        std::vector<std::pair<std::string, std::string>> extras;
+        //! -1 when the amount was passive at record time; then recordingValue holds it.
+        std::array<int32_t, 3> outputIndex{{-1, -1, -1}};
+        std::array<double,  3> recordingValue{{0.0, 0.0, 0.0}};
+    };
+
+    std::vector<std::pair<std::string, aadcNG::AADCResult>> cashflow_outputs;
+    std::vector<RecordedCashflow> cashflow_meta;
+
+    CashflowCapabilities cashflowCapabilities() const {
+        CashflowCapabilities c;
+        c.markableFlows = true;      // real AADC recording: flows live on the tape
+        c.alwaysPresent = HasAmount | HasPresentValue | HasPvBase |
+                          HasDiscountFactor | HasFxRate | HasNotional;
+        c.backendId = "mock";
+        c.backendVersion = "1";
+        return c;
+    }
+
+    //! THE PLUGIN SEAM (see core/CashflowBackend.hpp).
+    //! The backend supplies only this: the value of one row's one field, from
+    //! the CURRENT workspace. Grouping, sign splitting, weights, accumulator
+    //! layout and aggregation all live in the core and are not reimplemented
+    //! here -- which is what stops a backend from disagreeing with the layout.
+    //!
+    //! Flow amounts are marked OUTPUTS, so this reads the replay: no re-pricing
+    //! on a market tick. A row whose amount was passive at record time has
+    //! outputIndex -1 and answers from its recorded constant.
+    //!
+    //! No bank guard on the value read: a fully-passive output is a bank-0
+    //! c-ref whose value val() resolves from the constants pool. bankHasDiff
+    //! guards ADJOINTS, never values.
+    double readFlowValue(size_t row, FlowAmountField f) const {
+        const auto& m = cashflow_meta[row];
+        const int32_t oi = m.outputIndex[static_cast<size_t>(f)];
+        if (oi < 0) return m.recordingValue[static_cast<size_t>(f)];
+        return workspace->val(cashflow_outputs[static_cast<size_t>(oi)].second);
+    }
+
     // Diagnostics
     size_t num_active_to_passive = 0;
     std::string active_to_passive_locs;
+
+    //! CashflowBackend requirement. See the note on the concept in
+    //! CashflowBackend.hpp: this is how a caller checks that flow amounts are
+    //! live and no branch on an active value got frozen. Both failures are
+    //! silent at t0, so the number has to be reachable from the API rather
+    //! than only from a log line.
+    size_t passiveConversionCount() const { return num_active_to_passive; }
+
+    const std::string& passiveConversionLocations() const { return active_to_passive_locs; }
+
+    //! See CashflowBackend.hpp. mockPriceSwap sums every coupon from startDate,
+    //! so this backend's NPV INCLUDES past flows -- reconciliation therefore
+    //! needs them INCLUDED in the report, the opposite of ORE.
+    bool cashflows_reconcile = true;
+    bool cashflowsReconcileToNpv() const { return cashflows_reconcile; }
     std::string ops_stats;
     std::string rec_stats;
 
@@ -165,61 +239,92 @@ struct AADCMockKernel {
     //! Set all inputs to their recording values
     void setRecordingValues() {
         for (size_t i = 0; i < inputArgs.size(); ++i) {
-            workspace->valp(inputArgs[i])[0] = recording_market_input_values[i];
+            workspace->setVal(inputArgs[i], recording_market_input_values[i]);
         }
     }
 
     //! Set a market input value in the AADC workspace
     void setInputValue(size_t index, double value) {
         if (index < inputArgs.size()) {
-            workspace->valp(inputArgs[index])[0] = value;
+            // NG port: valp() is a dirty-ledger-UNTRACKED write and returns a
+            // view at the workspace's natural width. setVal() is the write route.
+            workspace->setVal(inputArgs[index], value);
         }
     }
 
     //! Run AADC forward pass and return weighted NPVs
     std::vector<double> runForward() {
-        kernelRunner->forward();
+        aadcFunc->forward(*workspace);
 
         std::vector<double> results;
         results.reserve(outputResults.size());
 
         for (size_t i = 0; i < outputResults.size(); ++i) {
-            double npv = workspace->valp(outputResults[i])[0];
             double weight = (i < trade_weights.size()) ? trade_weights[i] : 1.0;
-            results.push_back(npv * weight);
+            results.push_back(readOutput(i) * weight);
         }
 
         return results;
     }
 
+    //! Read one marked output out of the current workspace.
+    /*! NG port: val(), not valp(). val() resolves frozen cells, constants-pool
+     *  c-refs and ordinary slots in one place (workspace.h:1138-1143); valp()
+     *  throws on a frozen handle and is the dirty-ledger-untracked write route.
+     *
+     *  No bank guard: a fully-passive output interns as a bank-0 c-ref whose
+     *  value is still readable. bankHasDiff() is false there, so guarding on it
+     *  would silently replace the constant with 0.0. */
+    double readOutput(size_t i) const {
+        if (i >= outputResults.size()) return 0.0;
+        return workspace->val(outputResults[i]);
+    }
+
     //! Run AADC reverse pass with explicit output seeds (for scope-level sensitivities)
     void runReverse(const std::vector<double>& outputSeeds) {
+        // NG port, two changes here:
+        //  1. Seeding an output whose bank has no adjoint plane (a passive
+        //     c-ref) means writing through a nullptr from diffp(). Skip it —
+        //     nothing is downstream of a constant anyway.
+        //  2. The reverse walk is FLAG-GATED: a raw `diffp(out)[0] = seed`
+        //     writes the plane but leaves the live bit clear, so the walker
+        //     treats the slot as unseeded. setDiff() writes value AND bit.
+        aadcFunc->forward(*workspace);
         workspace->resetDiff();
         for (size_t i = 0; i < outputResults.size(); ++i) {
             double seed = (i < outputSeeds.size()) ? outputSeeds[i] : 0.0;
-            workspace->diffp(outputResults[i])[0] = seed;
+            const auto& h = outputResults[i];
+            if (!aadcNG::detail::bankHasDiff(static_cast<uint8_t>(h.varIdx() & 0xFu))) continue;
+            workspace->setDiff(h, seed);
         }
-        kernelRunner->reverse();
+        aadcFunc->reverse(*workspace);
     }
 
     //! Run AADC reverse pass (for sensitivity computation)
     void runReverse() {
-        // Reset all adjoints
+        aadcFunc->forward(*workspace);
         workspace->resetDiff();
 
-        // Seed output adjoints with trade weights
+        // Seed output adjoints with trade weights (same bank guard as above).
         for (size_t i = 0; i < outputResults.size(); ++i) {
             double weight = (i < trade_weights.size()) ? trade_weights[i] : 1.0;
-            workspace->diffp(outputResults[i])[0] = weight;
+            const auto& h = outputResults[i];
+            if (!aadcNG::detail::bankHasDiff(static_cast<uint8_t>(h.varIdx() & 0xFu))) continue;
+            workspace->setDiff(h, weight);
         }
 
-        kernelRunner->reverse();
+        aadcFunc->reverse(*workspace);
     }
 
     //! Get sensitivity of outputs w.r.t. a market input (after runReverse)
     double getSensitivity(size_t inputIndex) const {
         if (inputIndex >= inputArgs.size()) return 0.0;
-        return workspace->diffp(inputArgs[inputIndex])[0];
+        // Same per-bank contract as the seeding loops: an input with no adjoint
+        // plane has no sensitivity to report, which is 0.0, not a crash.
+        const auto& h = inputArgs[inputIndex];
+        if (!aadcNG::detail::bankHasDiff(static_cast<uint8_t>(h.varIdx() & 0xFu))) return 0.0;
+        if (const double* dp = workspace->diffp(h)) return dp[0];
+        return 0.0;
     }
 };
 
@@ -331,7 +436,8 @@ public:
         size_t idx = inputIdoubles_.size();
 
         inputIdoubles_.push_back(std::make_unique<idouble>(dfValue));
-        auto arg = inputIdoubles_.back()->markAsInput(name);
+        // NG port: markAsInput() takes no name — the name lives in inputs_.
+        auto arg = inputIdoubles_.back()->markAsInput();
         inputs_.push_back({name, arg});
         inputValues_.push_back(dfValue);
         inputTimes_.push_back(yearFrac);
@@ -356,7 +462,7 @@ public:
         size_t idx = inputIdoubles_.size();
 
         inputIdoubles_.push_back(std::make_unique<idouble>(spot));
-        auto arg = inputIdoubles_.back()->markAsInput(name);
+        auto arg = inputIdoubles_.back()->markAsInput();
         inputs_.push_back({name, arg});
         inputValues_.push_back(spot);
         inputTimes_.push_back(0.0);
@@ -378,7 +484,7 @@ public:
     }
 
     size_t inputCount() const { return inputs_.size(); }
-    const std::vector<std::pair<std::string, aadc::AADCArgument>>& inputs() const { return inputs_; }
+    const std::vector<std::pair<std::string, aadcNG::AADCArgument>>& inputs() const { return inputs_; }
     const std::vector<double>& inputValues() const { return inputValues_; }
     const std::vector<double>& inputTimes() const { return inputTimes_; }
     const std::vector<MarketInputType>& inputTypes() const { return inputTypes_; }
@@ -389,7 +495,7 @@ private:
     std::map<std::string, double> fxRates_;
 
     std::vector<std::unique_ptr<idouble>> inputIdoubles_;
-    std::vector<std::pair<std::string, aadc::AADCArgument>> inputs_;
+    std::vector<std::pair<std::string, aadcNG::AADCArgument>> inputs_;
     std::vector<double> inputValues_;
     std::vector<double> inputTimes_;
     std::vector<MarketInputType> inputTypes_;
@@ -428,6 +534,222 @@ inline idouble mockPriceBond(const AADCMockTrade& trade, AADCMockMarket& market)
     return trade.notional * (1.0 + trade.param) * df;
 }
 
+// ── Cashflow synthesis ──────────────────────────────────────────────────────
+// Each decomposition mirrors the corresponding pricer EXACTLY, so
+// `sum(flow PV) == trade NPV` holds by construction. That identity is the
+// backend conformance test, and it is what makes the mock a real vehicle for
+// the marked-output path.
+//
+// The flow-type vocabulary here is the MOCK's own and deliberately shares no
+// strings with ORE ("Interest"/"Notional") or rateslib ("FixedPeriod"/
+// "FloatPeriod") -- flow types are backend-bound, and the worker must group
+// them without interpreting them.
+
+struct MockCashflowOptions;   // defined below; threaded from the recorder
+
+template <typename KernelT>
+inline void mockAppendFlow(KernelT& kernel, const AADCMockTrade& trade,
+                           const std::string& flowType, int32_t legOrdinal,
+                           int32_t seq, int32_t payDate, idouble amount,
+                           idouble pv, double df, double notional, double rate,
+                           uint8_t fieldMask = aadc_liverisk::FlowFieldsDefault,
+                           int32_t asOfDate = 0, bool includePast = true,
+                           size_t maxRows = 0) {
+    // Past-flow filter and per-trade cap, mirroring the ORE recorder so both
+    // backends are configured the same way.
+    if (!includePast && asOfDate != 0 && payDate < asOfDate) return;
+    if (maxRows != 0 && kernel.cashflow_meta.size() >= maxRows) return;
+    typename KernelT::RecordedCashflow m;
+    m.tradeId = trade.tradeId;  m.tradeType = trade.tradeType;
+    m.flowType = flowType;      m.currency = "USD";  m.baseCurrency = "USD";
+    m.legLabel = "leg" + std::to_string(legOrdinal + 1);
+    m.legOrdinal = legOrdinal;  m.sequenceNo = seq;
+    m.payDateSerial = payDate;
+    m.present = HasAmount | HasPresentValue | HasPvBase | HasDiscountFactor |
+                HasFxRate | HasNotional | HasCoupon;
+    m.recordingDiscountFactor = df;
+    m.recordingNotional = notional;
+    m.recordingCoupon = rate;
+    m.extras.emplace_back("Curve", trade.curve);   // backend-specific extra
+
+    // Mark the three amounts.
+    //
+    // THE isRandom() GATE IS AN OPTIMISATION, NOT A REQUIREMENT. aadc-ng will
+    // happily markAsOutput() a value that depends on nothing: it allocates a
+    // slot and every replay reads the constant straight back. Verified against
+    // SDK 2.3.0 -- marking a bare `idoubleNG k = 7.25` yields 7.25 on every
+    // forward, exactly like a live output.
+    //
+    // We skip the slot for constants for two reasons, both cheap to revisit:
+    //   * a slot per constant is tape and workspace footprint bought for a
+    //     number that provably cannot change, and a cashflow report is mostly
+    //     constants (fixed coupons, notionals, redemptions);
+    //   * the resulting count is a genuinely useful diagnostic -- "17 passive"
+    //     on an ORE swap book is exactly the fixed-leg amount fields, and a
+    //     number that moves when it should not is a fast way to spot an engine
+    //     that has applied AAD_PASSIVE where it should not have.
+    //
+    // The gate is safe because isRandom() is queried DURING recording, where it
+    // reflects real tape connectivity (measured: a constant reads 0, a value
+    // derived from a marked input reads 1). Do not move this query after
+    // stopRecording(), where it no longer discriminates.
+    //
+    // If the dual read path (outputIndex >= 0 vs recordingValue) ever becomes
+    // the thing that bites, marking unconditionally is a one-line change here
+    // and in the ORE recorder's markField().
+    idouble vals[3] = {amount, pv, pv};   // mock: single base ccy, so PVBase == PV
+    const uint8_t bits[3] = {aadc_liverisk::FlowFieldAmount,
+                             aadc_liverisk::FlowFieldPresentValue,
+                             aadc_liverisk::FlowFieldPresentValueBase};
+    for (size_t f = 0; f < 3; ++f) {
+        m.recordingValue[f] = vals[f].val;   // always keep the record-time value
+        if ((fieldMask & bits[f]) == 0) continue;   // not requested -> no output slot
+        if (vals[f].isRandom()) {
+            m.outputIndex[f] = static_cast<int32_t>(kernel.cashflow_outputs.size());
+            kernel.cashflow_outputs.push_back(
+                {trade.tradeId + "|" + std::to_string(legOrdinal) + "|" +
+                 std::to_string(seq) + "|" + std::to_string(f),
+                 vals[f].markAsOutput()});
+        }
+    }
+    kernel.cashflow_meta.push_back(std::move(m));
+}
+
+//! Swap: fixed coupons (leg 0) vs PROJECTED float coupons (leg 1).
+//! sum(PV) = SUM N*r*DF(d) - N*(1 - DF_end) == fixedLeg - floatLeg.
+//!
+//! The two legs exist to show the two KINDS of flow amount, which is the whole
+//! reason a cashflow report needs marked outputs at all:
+//!
+//!   leg 0, FixedCoupon  amount = N * r          -- both operands are static
+//!                       trade data, so the product is a record-time CONSTANT.
+//!                       It cannot change on a tick because there is nothing
+//!                       for it to depend on. Its PV still moves: PV = amount
+//!                       * DF. mockAppendFlow skips the output slot and stores
+//!                       the value -- an OPTIMISATION, not a constraint: see
+//!                       the note on the isRandom() gate there.
+//!
+//!   leg 1, FloatCoupon  amount = -N * (DF_prev/DF - 1), the projected forward
+//!                       over the period. That is a live function of two
+//!                       discount factors, so it IS marked as an output and is
+//!                       re-read from the workspace on every replay.
+//!
+//! The float leg used to be modelled as a telescoped notional exchange (-N at
+//! start, +N*DF_end at end). That has the right PV but the wrong ANATOMY: both
+//! amounts are constants, so the mock could not exhibit a live amount on a
+//! coupon and did not mirror what a real floating leg does. Projected coupons
+//! telescope to exactly the same PV -- sum -N*(DF_prev - DF) = -N*(1 - DF_end)
+//! -- so the reconciliation identity against mockPriceSwap is unchanged.
+template <typename KernelT>
+inline void mockCashflowsSwap(KernelT& k, const AADCMockTrade& t, AADCMockMarket& mkt,
+                 const MockCashflowOptions& opt = {}, size_t cap = 0) {
+    int32_t seq = 0;
+    for (int32_t d = t.startDate + 365; d <= t.endDate; d += 365, ++seq) {
+        idouble& df = mkt.discount(t.curve, d);
+        idouble amt = t.notional * t.param;
+        mockAppendFlow(k, t, "FixedCoupon", 0, seq, d, amt, amt * df,
+                       df.val, t.notional, t.param,
+                   opt.fieldMask, opt.asOfDate, opt.includePast, cap);
+    }
+    // DF at the start of the first period. The pricer's float leg is
+    // N*(1 - DF_end), i.e. it measures from a start DF of exactly 1, so this
+    // seed must be 1.0 for the telescoping identity to be exact rather than
+    // approximate.
+    idouble dfPrev = 1.0;
+    int32_t lastPeriodEnd = t.startDate;
+    seq = 0;
+    for (int32_t d = t.startDate + 365; d <= t.endDate; d += 365, ++seq) {
+        idouble& df = mkt.discount(t.curve, d);
+        idouble amt = idouble(-t.notional) * (dfPrev / df - 1.0);
+        mockAppendFlow(k, t, "FloatCoupon", 1, seq, d, amt, amt * df,
+                       df.val, t.notional, 0.0,
+                   opt.fieldMask, opt.asOfDate, opt.includePast, cap);
+        dfPrev = df;
+        lastPeriodEnd = d;
+    }
+    // FINAL STUB PERIOD. The two legs are asymmetric in the pricer and the
+    // synthesis has to match that, not tidy it up:
+    //
+    //   fixed leg  walks the same `start + 365k <= end` grid in BOTH the pricer
+    //              and the loop above, so it agrees by construction and needs no
+    //              stub -- the pricer simply drops any tail past the last grid
+    //              point, and so do we.
+    //   float leg  is N*(1 - DF(endDate)) in the pricer -- measured to endDate,
+    //              NOT to the last grid point.
+    //
+    // So whenever endDate is not exactly startDate + 365k the coupons above
+    // telescope to -N*(1 - DF(lastPeriodEnd)) while the pricer wants
+    // -N*(1 - DF(endDate)), and the report silently disagrees with the price.
+    // Measured before this stub existed, on a 1M notional swap: +2 days out by
+    // 1.6e-3 relative, +6 months out by 1.7e-1 -- and the flow total was
+    // IDENTICAL in every case, because it never depended on endDate at all.
+    //
+    // It stayed hidden because the fixture book (15-Jan-2024 -> 13-Jan-2029) is
+    // exactly 5 x 365, so every reconciliation test was passing on the one
+    // maturity where the bug cannot show.
+    //
+    // Emitting the stub restores the telescoping to DF(endDate) exactly. It also
+    // covers a swap shorter than one period: the loop never runs, dfPrev is 1.0,
+    // and this single flow is the whole leg.
+    if (lastPeriodEnd < t.endDate) {
+        idouble& dfEnd = mkt.discount(t.curve, t.endDate);
+        idouble amt = idouble(-t.notional) * (dfPrev / dfEnd - 1.0);
+        mockAppendFlow(k, t, "FloatCoupon", 1, seq, t.endDate, amt, amt * dfEnd,
+                       dfEnd.val, t.notional, 0.0,
+                   opt.fieldMask, opt.asOfDate, opt.includePast, cap);
+    }
+}
+
+//! FxFwd: receive N*fx (near), pay N*strike (far). sum(PV) = N*(fx-K)*DF.
+template <typename KernelT>
+inline void mockCashflowsFxFwd(KernelT& k, const AADCMockTrade& t, AADCMockMarket& mkt,
+                 const MockCashflowOptions& opt = {}, size_t cap = 0) {
+    idouble& df = mkt.discount(t.curve, t.endDate);
+    idouble& fx = mkt.fxSpot(t.fxPair);
+    idouble near_ = t.notional * fx;
+    mockAppendFlow(k, t, "FxNearLeg", 0, 0, t.endDate, near_, near_ * df,
+                   df.val, t.notional, 0.0,
+                   opt.fieldMask, opt.asOfDate, opt.includePast, cap);
+    idouble far_ = idouble(-t.notional * t.param);
+    mockAppendFlow(k, t, "FxFarLeg", 1, 0, t.endDate, far_, far_ * df,
+                   df.val, t.notional, t.param,
+                   opt.fieldMask, opt.asOfDate, opt.includePast, cap);
+}
+
+//! Bond: coupon + redemption. sum(PV) = N*(1+c)*DF.
+template <typename KernelT>
+inline void mockCashflowsBond(KernelT& k, const AADCMockTrade& t, AADCMockMarket& mkt,
+                 const MockCashflowOptions& opt = {}, size_t cap = 0) {
+    idouble& df = mkt.discount(t.curve, t.endDate);
+    idouble cpn = t.notional * t.param;
+    mockAppendFlow(k, t, "Coupon", 0, 0, t.endDate, cpn, cpn * df,
+                   df.val, t.notional, t.param,
+                   opt.fieldMask, opt.asOfDate, opt.includePast, cap);
+    idouble prn = idouble(t.notional);
+    mockAppendFlow(k, t, "Redemption", 0, 1, t.endDate, prn, prn * df,
+                   df.val, t.notional, 0.0,
+                   opt.fieldMask, opt.asOfDate, opt.includePast, cap);
+}
+
+//! Options threaded from the recorder, so the mock and ORE backends are
+//! configured identically rather than merely similarly.
+struct MockCashflowOptions {
+    uint8_t fieldMask = aadc_liverisk::FlowFieldsDefault;
+    int32_t asOfDate = 0;
+    bool includePast = true;
+    size_t maxRowsPerTrade = 0;
+};
+
+template <typename KernelT>
+inline void mockCashflowsForTrade(KernelT& k, const AADCMockTrade& t, AADCMockMarket& mkt,
+                                  const MockCashflowOptions& opt = {}) {
+    const size_t before = k.cashflow_meta.size();
+    const size_t cap = opt.maxRowsPerTrade ? before + opt.maxRowsPerTrade : 0;
+    if (t.tradeType == "Swap")  { mockCashflowsSwap(k, t, mkt, opt, cap);  return; }
+    if (t.tradeType == "FxFwd") { mockCashflowsFxFwd(k, t, mkt, opt, cap); return; }
+    mockCashflowsBond(k, t, mkt, opt, cap);
+}
+
 inline idouble mockPriceTrade(const AADCMockTrade& trade, AADCMockMarket& market) {
     if (trade.tradeType == "Swap") return mockPriceSwap(trade, market);
     if (trade.tradeType == "FxFwd") return mockPriceFxFwd(trade, market);
@@ -441,6 +763,22 @@ inline idouble mockPriceTrade(const AADCMockTrade& trade, AADCMockMarket& market
 class AADCMockKernelRecorder {
 public:
     struct Options {
+        //! Record cashflows and mark flow amounts as AADC outputs.
+        //! RECORD-TIME decision: outputs are baked into the tape at
+        //! stopRecording() and cannot be added to an existing kernel.
+        bool recordCashflows = false;
+
+        //! Include flows that have already paid. Same meaning as the ORE
+        //! recorder's flag, so the two backends configure identically.
+        bool includePastCashflows = false;
+
+        //! Which amounts to mark as outputs (FlowFieldAmount | ...). Marking
+        //! fewer costs fewer output slots per flow.
+        uint8_t cashflowFields = aadc_liverisk::FlowFieldsDefault;
+
+        //! Hard cap on rows per trade; 0 = unlimited.
+        size_t maxCashflowsPerTrade = 0;
+
         size_t maxNumVariables = 100 * 1024 * 1024;
         std::string context = "AADCMockKernelRecorder::record";
         bool verbose = false;
@@ -467,19 +805,33 @@ public:
         market.setFxRate("USDJPY", 150.0);
 
         // ── Phase 2: Start AADC recording ────────────────────────────
-        auto aadcFunc = std::make_shared<aadc::AADCFunctions<__m256d>>();
+        auto aadcFunc = std::make_shared<aadcNG::AADCFunctions>();
         aadcFunc->startRecording();
 
         // ── Phase 3: Price each trade (registers inputs via market) ─
         for (const auto& [tradeId, trade] : parser.trades()) {
             idouble npv = mockPriceTrade(*trade, market);
 
-            auto npvResult = npv.markAsOutput(tradeId);
-            double npvVal = aadc::value(npv);
+            // NG port: markAsOutput() takes no name; the id is kept alongside.
+            auto npvResult = npv.markAsOutput();
+            double npvVal = npv.val;
 
             kernel->trade_outputs.push_back({tradeId, npvVal});
             kernel->outputResults.push_back(npvResult);
             kernel->trade_weights.push_back(1.0);
+
+            // Cashflows MUST be marked inside the recording session -- outputs
+            // are baked into the tape at stopRecording() and cannot be added later.
+            if (options_.recordCashflows) {
+                MockCashflowOptions cfo;
+                cfo.fieldMask       = options_.cashflowFields;
+                cfo.asOfDate        = config_->asOfExcelDate();
+                cfo.includePast     = options_.includePastCashflows;
+                cfo.maxRowsPerTrade = options_.maxCashflowsPerTrade;
+                kernel->cashflows_reconcile =
+                    options_.includePastCashflows && options_.maxCashflowsPerTrade == 0;
+                mockCashflowsForTrade(*kernel, *trade, market, cfo);
+            }
         }
 
         // ── Phase 4: Stop recording, harvest from market ────────────
@@ -502,11 +854,9 @@ public:
         }
 
         auto workspace = aadcFunc->createWorkSpace();
-        auto runner = std::make_shared<aadc::KernelRunner>(aadcFunc, workspace);
 
         kernel->aadcFunc = aadcFunc;
         kernel->workspace = workspace;
-        kernel->kernelRunner = runner;
 
         if (options_.verbose) {
             std::cout << options_.context << ": Recorded AADC kernel with "

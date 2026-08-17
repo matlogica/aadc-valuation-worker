@@ -19,6 +19,7 @@
 #pragma once
 
 #include "ResultStorage.hpp"
+#include "CashflowWire.hpp"
 
 #include <hazelcast/client/hazelcast_client.h>
 
@@ -224,6 +225,82 @@ public:
         std::memcpy(p, riskMatrix.data(), matrixSize * sizeof(double));
 
         batch_[key] = std::move(buf);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Cashflows -- COLUMNAR, one map entry per column.
+    //
+    // The consumer is an Arrow-IPC columnar pipeline feeding an in-memory grid,
+    // so per-column entries land 1:1 on what it already expects; a single
+    // row-oriented blob would have to be parsed and transposed on arrival.
+    //
+    // Encoding lives in CashflowWire.hpp, deliberately free of any Hazelcast
+    // type, so the byte layout is unit-tested even though this file cannot be
+    // compiled without hazelcast-cpp-client (BUILD_HAZELCAST defaults OFF).
+    // ═══════════════════════════════════════════════════════════════════
+
+    //! STATIC. Once per pack at registration -- never per tick.
+    void registerCashflowSchema(
+        int64_t packId,
+        const std::vector<FlowId>&  flowIds,
+        const std::vector<TradeId>& tradeIds,
+        const std::vector<int32_t>& legOrdinals,
+        const std::vector<int32_t>& sequenceNos,
+        const std::vector<int32_t>& payDateSerials,
+        const std::vector<int32_t>& flowTypeIdx,
+        const std::vector<int32_t>& currencyIdx,
+        const std::vector<std::string>& flowTypeDict,
+        const std::vector<std::string>& currencyDict,
+        const std::string& backendId,
+        const std::string& backendVersion) override {
+
+        namespace w = aadc_liverisk::wire;
+        auto put = [&](const char* c, std::vector<char> v) {
+            batch_[w::schemaKey(packId, c)] =
+                std::vector<hazelcast::byte>(v.begin(), v.end());
+        };
+        put(w::col::kFlowId,       w::encodeIdColumn(flowIds));
+        put(w::col::kTradeId,      w::encodeIdColumn(tradeIds));
+        put(w::col::kLegOrdinal,   w::encodeColumn(legOrdinals));
+        put(w::col::kSequenceNo,   w::encodeColumn(sequenceNos));
+        put(w::col::kPayDate,      w::encodeColumn(payDateSerials));
+        put(w::col::kFlowTypeIdx,  w::encodeColumn(flowTypeIdx));
+        put(w::col::kCurrencyIdx,  w::encodeColumn(currencyIdx));
+        put(w::col::kFlowTypeDict, w::encodeStringColumn(flowTypeDict));
+        put(w::col::kCurrencyDict, w::encodeStringColumn(currencyDict));
+        // Which vocabulary these rows speak. Flow types are backend-bound, and
+        // neither ORE nor rateslib treats its type set as a stability contract,
+        // so a consumer must be able to tell what it is reading.
+        put(w::col::kBackend, w::encodeStringColumn({backendId, backendVersion}));
+    }
+
+    //! HOT, PerFlow only. Three float64 columns. No strings, no ids.
+    void storeCashflowValues(
+        int64_t packId,
+        const std::vector<double>& amounts,
+        const std::vector<double>& presentValues,
+        const std::vector<double>& presentValuesBase) override {
+
+        namespace w = aadc_liverisk::wire;
+        auto put = [&](const char* c, std::vector<char> v) {
+            batch_[w::valuesKey(packId, c)] =
+                std::vector<hazelcast::byte>(v.begin(), v.end());
+        };
+        put(w::col::kAmount,       w::encodeColumn(amounts));
+        put(w::col::kPresentValue, w::encodeColumn(presentValues));
+        put(w::col::kPvBase,       w::encodeColumn(presentValuesBase));
+    }
+
+    //! HOT and small -- the fast-path payload.
+    void storeCashflowAggregates(
+        ScopeId scopeId,
+        const std::vector<CashflowAggregate>& aggregates) override {
+
+        namespace w = aadc_liverisk::wire;
+        for (auto& [column, payload] : w::encodeAggregates(aggregates)) {
+            batch_[w::aggregateKey(scopeId.value, column)] =
+                std::vector<hazelcast::byte>(payload.begin(), payload.end());
+        }
     }
 
     void storeNameMappings(

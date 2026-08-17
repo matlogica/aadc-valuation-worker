@@ -13,6 +13,8 @@
 #include "ScopeRegistry.hpp"
 #include "MarketInputRegistry.hpp"
 #include "SensitivityRegistry.hpp"
+#include "CashflowRegistry.hpp"
+#include "CashflowBackend.hpp"
 
 #include <cmath>
 #include <fstream>
@@ -269,6 +271,9 @@ public:
         const auto& info = tradeRegistry_.getTradeInfo(tradeId);
         auto& kernel = kernels_[info.kernelIndex];
         kernel->trade_weights[info.outputIndex] = weight;
+
+        // Weights change; the cashflow grouping does not.
+        flowWeightsDirty_ = true;
     }
 
     //! Get all active (non-cancelled) trade IDs
@@ -584,6 +589,15 @@ public:
             }
         }
 
+        // ── Cashflow accumulators, zeroed for this calculate() ───────────
+        lastCashflowDetail_ = options.cashflowDetail;
+        if (options.cashflowDetail != CashflowDetail::None) {
+            if (flowWeightsDirty_) refreshFlowWeights();
+            cashflowAcc_.assign(cashflowGroupDef_.size() * kCashflowAccSlots, 0.0);
+            cashflowCount_.assign(cashflowGroupDef_.size() * kCashflowCountSlots, 0);
+            cachedFlowValues_.clear();
+        }
+
         // Run forward pass for each relevant kernel; cache results per kernel
         std::unordered_map<size_t, std::vector<double>> kernelResults;
         for (size_t k : kernelsToRun) {
@@ -599,6 +613,29 @@ public:
 
             // Run kernel forward pass
             kernelResults[k] = kernel->runForward();
+
+            // Cashflows are marked OUTPUTS: this reads the workspace the
+            // forward pass just filled. Every market tick refreshes the flows
+            // with no re-pricing. Neither branch replays.
+            if (options.cashflowDetail != CashflowDetail::None &&
+                k < flowGroupKey_.size() && !flowGroupKey_[k].empty()) {
+                accumulateCashflows(*kernel,
+                                    flowGroupKey_[k].data(),
+                                    flowGroupRow_[k].data(),
+                                    flowGroupWeight_[k].data(),
+                                    flowGroupKey_[k].size(),
+                                    cashflowAcc_.data(),
+                                    cashflowCount_.data(),
+                                    cashflowGroupDef_.size());
+                if (options.cashflowDetail == CashflowDetail::PerFlow) {
+                    // Drill-down cache, keyed by (row, field) -- flat, 3 per row.
+                    auto& v = cachedFlowValues_[k];
+                    v.clear(); v.reserve(kernel->cashflow_meta.size() * 3);
+                    for (size_t r = 0; r < kernel->cashflow_meta.size(); ++r)
+                        for (size_t fi = 0; fi < kNumFlowAmountFields; ++fi)
+                            v.push_back(kernel->readFlowValue(r, static_cast<FlowAmountField>(fi)));
+                }
+            }
         }
 
         // Cache trade-level prices (if tradeLevel is on)
@@ -815,6 +852,140 @@ public:
     // ═══════════════════════════════════════════════════════════════════
 
     //! Get sensitivity IDs relevant to a scope
+    // ═══════════════════════════════════════════════════════════════════
+    // Cashflows
+    //
+    // Scope level is the FAST PATH (CashflowDetail::ScopeOnly). Per-flow and
+    // per-trade accessors need CashflowDetail::PerFlow and are deliberately
+    // allowed to be slower - they cost an allocation and a copy, never another
+    // revaluation.
+    // ═══════════════════════════════════════════════════════════════════
+
+    //! Number of cashflow rows across all kernels (0 if none were recorded).
+    size_t cashflowCount() const { return cashflowRegistry_.flowCount(); }
+
+    std::vector<FlowId> getAllFlowIds() const { return cashflowRegistry_.getAllFlowIds(); }
+
+    std::vector<FlowId> getFlowsForTrade(TradeId tradeId) const {
+        return cashflowRegistry_.getFlowsForTrade(tradeId);
+    }
+
+    std::vector<FlowId> getFlowsForScope(ScopeId scopeId) const {
+        std::vector<FlowId> out;
+        for (TradeId t : scopeRegistry_.getTradesInScope(scopeId)) {
+            auto f = cashflowRegistry_.getFlowsForTrade(t);
+            out.insert(out.end(), f.begin(), f.end());
+        }
+        return out;
+    }
+
+    const FlowMeta& getFlowMeta(FlowId flowId) const {
+        return cashflowRegistry_.getFlowMeta(flowId);
+    }
+
+    const CashflowRegistry& cashflowRegistry() const { return cashflowRegistry_; }
+
+    //! Replayed value of one amount field for one flow.
+    double getFlowValue(FlowId flowId, FlowAmountField field) const {
+        requirePerFlow("getFlowValue");
+        const FlowMeta& m = cashflowRegistry_.getFlowMeta(flowId);
+        auto it = cachedFlowValues_.find(m.kernelIndex);
+        const size_t slot = m.rowInKernel * kNumFlowAmountFields + static_cast<size_t>(field);
+        if (it == cachedFlowValues_.end() || slot >= it->second.size())
+            return m.recordingValue[static_cast<size_t>(field)];
+        return it->second[slot];
+    }
+
+
+    //! Replayed values of one amount field, parallel to getAllFlowIds().
+    std::vector<double> getFlowValues(
+        FlowAmountField field = FlowAmountField::PresentValueBase) const {
+        requirePerFlow("getFlowValues");
+        std::vector<double> out;
+        out.reserve(cashflowRegistry_.flowCount());
+        for (FlowId id : cashflowRegistry_.getAllFlowIds()) out.push_back(getFlowValue(id, field));
+        return out;
+    }
+
+    //! Replayed values for a chosen subset, parallel to flowIds.
+    std::vector<double> getFlowValues(const std::vector<FlowId>& flowIds,
+                                      FlowAmountField field) const {
+        requirePerFlow("getFlowValues");
+        std::vector<double> out;
+        out.reserve(flowIds.size());
+        for (FlowId id : flowIds) out.push_back(getFlowValue(id, field));
+        return out;
+    }
+
+    //! What this backend supplies (markable flows, guaranteed fields, id).
+    CashflowCapabilities cashflowCapabilities() const {
+        return kernels_.empty() ? CashflowCapabilities{}
+                                : kernels_.front()->cashflowCapabilities();
+    }
+
+    //! Active->passive conversions summed over every recorded kernel.
+    //!
+    //! Summed, not taken from the first kernel: each addTrades() records its own
+    //! tape, so a book that recorded cleanly in kernel 0 and badly in kernel 3
+    //! must not read as clean. See the note on the concept requirement in
+    //! CashflowBackend.hpp for why this number is worth asserting on -- both
+    //! things it detects are silent at t0 and wrong afterwards.
+    //!
+    //! This is a RECORD-TIME property. It does not change on a market tick, so
+    //! read it once after addTrades() rather than per calculate().
+    size_t passiveConversionCount() const {
+        size_t n = 0;
+        for (const auto& k : kernels_) {
+            if (k) n += k->passiveConversionCount();
+        }
+        return n;
+    }
+
+    //! Where the conversions are, concatenated over kernels. Empty when clean.
+    //!
+    //! Kernel-prefixed because a multi-kernel book gives the same file:line
+    //! twice otherwise, and which recording it came from is the part that tells
+    //! you which trades to look at.
+    std::string passiveConversionLocations() const {
+        std::string out;
+        for (size_t i = 0; i < kernels_.size(); ++i) {
+            if (!kernels_[i]) continue;
+            const std::string& s = kernels_[i]->passiveConversionLocations();
+            if (s.empty()) continue;
+            out += "kernel " + std::to_string(i) + ":\n" + s;
+        }
+        return out;
+    }
+
+    //! Aggregate by scope / flow type / currency. Cheap at either detail level:
+    //! O(groups), not O(flows) - it rolls up accumulators filled during replay.
+    std::vector<CashflowAggregate> getCashflowAggregates(
+        const CashflowAggregationSpec& spec = {}) const {
+        if (lastCashflowDetail_ == CashflowDetail::None) {
+            throw std::runtime_error(
+                "AADCPricingWorkerT::getCashflowAggregates: no cashflow results "
+                "(calculate() ran with cashflowDetail=None)");
+        }
+        return rollUpCashflowAggregates(spec);
+    }
+
+    //! Scope total in base currency. The direct analogue of getPriceByScope.
+    //! Returns presentValueBase - the only field summable across currencies.
+    double getCashflowPvBaseByScope(ScopeId scopeId) const {
+        if (lastCashflowDetail_ == CashflowDetail::None) {
+            throw std::runtime_error(
+                "AADCPricingWorkerT::getCashflowPvBaseByScope: no cashflow results "
+                "(calculate() ran with cashflowDetail=None)");
+        }
+        double total = 0.0;
+        for (size_t g = 0; g < cashflowGroupDef_.size(); ++g) {
+            if (cashflowGroupDef_[g][0] == static_cast<int32_t>(scopeId.value)) {
+                total += cashflowAcc_[g * kCashflowAccSlots + 3];
+            }
+        }
+        return total;
+    }
+
     std::vector<SensitivityId> getSensitivityIdsForScope(ScopeId scopeId) const {
         auto it = scopeToSensitivityIds_.find(scopeId);
         if (it == scopeToSensitivityIds_.end()) {
@@ -1200,6 +1371,30 @@ public:
         }
 
         resultStorage_->storeTimings(lastCalcStartMs_, lastPricingEndMs_);
+        // ── Cashflows ────────────────────────────────────────────────────
+        // Aggregates are the fast-path payload. Per-flow value vectors go only
+        // when PerFlow was actually computed. The schema was pushed once at
+        // registration -- never here.
+        if (options.storeCashflows && lastCashflowDetail_ != CashflowDetail::None &&
+            cashflowRegistry_.flowCount() > 0) {
+            for (ScopeId scopeId : targetScopes) {
+                CashflowAggregationSpec spec; spec.scopeIds = {scopeId};
+                resultStorage_->storeCashflowAggregates(scopeId, rollUpCashflowAggregates(spec));
+            }
+            if (lastCashflowDetail_ == CashflowDetail::PerFlow) {
+                for (size_t k = 0; k < kernelFlowIds_.size(); ++k) {
+                    if (kernelFlowIds_[k].empty()) continue;
+                    std::vector<double> a, pv, pvb;
+                    for (FlowId fid : kernelFlowIds_[k]) {
+                        a.push_back(getFlowValue(fid, FlowAmountField::Amount));
+                        pv.push_back(getFlowValue(fid, FlowAmountField::PresentValue));
+                        pvb.push_back(getFlowValue(fid, FlowAmountField::PresentValueBase));
+                    }
+                    resultStorage_->storeCashflowValues(static_cast<int64_t>(k), a, pv, pvb);
+                }
+            }
+        }
+
         resultStorage_->endStore();
     }
 
@@ -1245,6 +1440,201 @@ protected:
     // ─────────────────────────────────────────────────────────────────
     // Helper Methods
     // ─────────────────────────────────────────────────────────────────
+
+    //! Register the cashflow rows a kernel captured, then precompute the
+    //! (scope, flowType, currency) grouping the ScopeOnly fast path uses.
+    /*! Everything string-valued happens HERE, once. The tick loop then walks
+     *  int32 indices only. Also pushes the static schema to ResultStorage - once
+     *  per pack, never per tick. */
+    void registerCashflowsFromKernel(const KernelPtr& kernel, size_t kernelIndex) {
+        if (flowGroupKey_.size() <= kernelIndex) {
+            flowGroupKey_.resize(kernelIndex + 1);
+            flowGroupRow_.resize(kernelIndex + 1);
+            flowGroupFlowIdx_.resize(kernelIndex + 1);
+            flowGroupWeight_.resize(kernelIndex + 1);
+            kernelFlowIds_.resize(kernelIndex + 1);
+        }
+        if (kernel->cashflow_meta.empty()) return;
+
+        auto flowIds = cashflowRegistry_.registerFlowsFromKernel(
+            kernel, kernelIndex,
+            [this, kernelIndex](const std::string& sid) {
+                // Resolve to a TradeId ONLY if that trade belongs to THIS kernel.
+                //
+                // registerTradesFromKernel() skips a string id it has already
+                // seen, so re-adding the same trade in a second pack leaves it
+                // owned by the first. Without the kernelIndex check the second
+                // pack's rows still resolved -- to the FIRST pack's TradeId --
+                // and the same economic flows were registered twice. Measured on
+                // one bond added in two add_trades() calls: 4 flow rows instead
+                // of 2, and the cashflow total came to 3,580,545 against a scope
+                // NPV of 1,790,272, i.e. exactly double. NPV was right because
+                // the trade table already de-duplicates; only the report doubled.
+                if (!tradeRegistry_.hasTrade(sid)) return TradeId();
+                const TradeId tid = tradeRegistry_.getTradeId(sid);
+                if (tradeRegistry_.getTradeInfo(tid).kernelIndex != kernelIndex)
+                    return TradeId();
+                return tid;
+            });
+        kernelFlowIds_[kernelIndex] = flowIds;
+
+        // Grow the accumulators with the group table. They are otherwise sized
+        // only inside calculate(), while cashflowGroupDef_ grows here -- so an
+        // addTrades() after a calculate() left getCashflowAggregates() and
+        // getCashflowPvBaseByScope() looping over the NEW group count while
+        // indexing the OLD, shorter buffers. That read out of bounds and did not
+        // crash, because allocator slack absorbed it: the worst kind, invisible
+        // in testing and a hard fault under ASAN or a hardened allocator.
+        //
+        // Zero-filled: the new groups legitimately hold nothing until the next
+        // calculate() fills them, which is a correct answer rather than a stale
+        // one from a previous tick.
+        if (!kernel->cashflowsReconcileToNpv()) cashflowsReconcile_ = false;
+        cashflowAcc_.resize(cashflowGroupDef_.size() * kCashflowAccSlots, 0.0);
+        cashflowCount_.resize(cashflowGroupDef_.size() * kCashflowCountSlots, 0);
+
+        // One entry per (row, scope) pair. A trade in N scopes contributes to
+        // all N groups - the same double-count-on-overlap semantics scope NPV
+        // already has, simply precomputed.
+        auto& keys = flowGroupKey_[kernelIndex];
+        auto& rows = flowGroupRow_[kernelIndex];
+        auto& fidx = flowGroupFlowIdx_[kernelIndex];
+        keys.clear(); rows.clear();
+        for (size_t i = 0; i < flowIds.size(); ++i) {
+            const FlowMeta& m = cashflowRegistry_.getFlowMeta(flowIds[i]);
+            const auto& info = tradeRegistry_.getTradeInfo(m.tradeId);
+            for (ScopeId s : info.scopeIds) {
+                // Pay date is part of the key: the accumulator is a ladder at
+                // native date granularity, which downstream buckets as it likes.
+                std::array<int32_t, 4> def{{static_cast<int32_t>(s.value),
+                                            m.flowTypeIdx, m.currencyIdx,
+                                            m.payDateSerial}};
+                auto it = cashflowGroupIndex_.find(def);
+                int32_t g;
+                if (it == cashflowGroupIndex_.end()) {
+                    g = static_cast<int32_t>(cashflowGroupDef_.size());
+                    cashflowGroupDef_.push_back(def);
+                    cashflowGroupIndex_.emplace(def, g);
+                } else {
+                    g = it->second;
+                }
+                keys.push_back(g);
+                // cashflow_meta row for accumulateCashflows()...
+                rows.push_back(static_cast<int32_t>(m.rowInKernel));
+                // ...and the compacted flow index for refreshFlowWeights().
+                fidx.push_back(static_cast<int32_t>(i));
+            }
+        }
+        flowWeightsDirty_ = true;
+
+        // STATIC schema push - once per pack. Pushed even if the tick loop only
+        // ever sends aggregates, so a consumer that later wants per-flow detail
+        // already has the row identities.
+        if (resultStorage_) {
+            std::vector<TradeId> tids; std::vector<int32_t> legs, cfNos, payDates, ftIdx, ccyIdx;
+            tids.reserve(flowIds.size());
+            for (FlowId fid : flowIds) {
+                const FlowMeta& m = cashflowRegistry_.getFlowMeta(fid);
+                tids.push_back(m.tradeId);
+                legs.push_back(m.legOrdinal);
+                cfNos.push_back(m.sequenceNo);
+                payDates.push_back(m.payDateSerial);
+                ftIdx.push_back(m.flowTypeIdx);
+                ccyIdx.push_back(m.currencyIdx);
+            }
+            const auto caps = kernel->cashflowCapabilities();
+            resultStorage_->registerCashflowSchema(
+                static_cast<int64_t>(kernelIndex), flowIds, tids, legs, cfNos, payDates,
+                ftIdx, ccyIdx, cashflowRegistry_.flowTypes(), cashflowRegistry_.currencies(),
+                caps.backendId, caps.backendVersion);
+        }
+
+        std::cout << "AADCPricingWorkerT: Registered " << flowIds.size()
+                  << " cashflow rows from kernel " << kernelIndex
+                  << " into " << cashflowGroupDef_.size() << " groups" << std::endl;
+    }
+
+    //! Per-flow accessors must fail loudly rather than return stale or empty
+    //! data - the same discipline getTradeSensitivityValues uses for
+    //! tradeLevelRisk.
+    void requirePerFlow(const char* who) const {
+        if (lastCashflowDetail_ != CashflowDetail::PerFlow) {
+            throw std::runtime_error(
+                std::string("AADCPricingWorkerT::") + who +
+                ": per-flow cashflow values not available (calculate() ran with "
+                "cashflowDetail=ScopeOnly or None; use PerFlow)");
+        }
+    }
+
+    //! Refresh the per-entry trade weights. Weights change (setTradeWeight,
+    //! cancelTrades); the grouping does not, so only this is invalidated.
+    void refreshFlowWeights() {
+        for (size_t k = 0; k < flowGroupFlowIdx_.size(); ++k) {
+            const auto& rows = flowGroupFlowIdx_[k];   // index into kernelFlowIds_, NOT the meta row
+            auto& w = flowGroupWeight_[k];
+            w.assign(rows.size(), 1.0);
+            for (size_t e = 0; e < rows.size(); ++e) {
+                const FlowMeta& m = cashflowRegistry_.getFlowMeta(kernelFlowIds_[k][rows[e]]);
+                const auto& info = tradeRegistry_.getTradeInfo(m.tradeId);
+                // Use the weight alone, exactly as runForward() does for trade
+                // NPVs (cancelTrades sets weight 0.0). Consulting `cancelled`
+                // as well would make restoreTrades() a no-op for cashflows.
+                w[e] = info.weight;
+            }
+        }
+        flowWeightsDirty_ = false;
+    }
+
+    //! Roll the finest accumulators up into the requested grouping. O(groups).
+    std::vector<CashflowAggregate> rollUpCashflowAggregates(
+        const CashflowAggregationSpec& spec) const {
+
+        std::set<ScopeId> wanted(spec.scopeIds.begin(), spec.scopeIds.end());
+        std::map<std::array<int32_t, 4>, CashflowAggregate> out;
+
+        for (size_t g = 0; g < cashflowGroupDef_.size(); ++g) {
+            const auto& def = cashflowGroupDef_[g];
+            ScopeId sid(def[0]);
+            if (!wanted.empty() && wanted.count(sid) == 0) continue;
+
+            std::array<int32_t, 4> key{{spec.byScope    ? def[0] : -1,
+                                        spec.byFlowType ? def[1] : -1,
+                                        spec.byCurrency ? def[2] : -1,
+                                        spec.byPayDate  ? def[3] : 0}};
+            auto& a = out[key];
+            a.scopeId  = spec.byScope    ? sid : ScopeId();
+            a.flowType = spec.byFlowType ? cashflowRegistry_.flowTypeName(def[1]) : std::string();
+            a.currency = spec.byCurrency ? cashflowRegistry_.currencyName(def[2]) : std::string();
+            a.payDateSerial = spec.byPayDate ? def[3] : 0;
+            a.inflowAmount     += cashflowAcc_[g * kCashflowAccSlots + 0];   // gross in
+            a.outflowAmount    += cashflowAcc_[g * kCashflowAccSlots + 1];   // gross out
+            a.presentValue     += cashflowAcc_[g * kCashflowAccSlots + 2];   // net
+            a.presentValueBase += cashflowAcc_[g * kCashflowAccSlots + 3];   // net
+            a.inflowCount      += cashflowCount_[g * kCashflowCountSlots + 0];
+            a.outflowCount     += cashflowCount_[g * kCashflowCountSlots + 1];
+            // Incomplete capture is a property of the RECORDING, so it is set on
+            // every aggregate rather than attributed per group: a filtered row
+            // never became a row, so there is no group to attribute it to.
+            if (!cashflowsReconcile_) a.partialCoverage = true;
+        }
+
+        std::vector<CashflowAggregate> result;
+        result.reserve(out.size());
+        for (auto& [key, a] : out) {
+            // amount / presentValue are in the flow's own currency, so they are
+            // only meaningful when the group is currency-homogeneous. An explicit
+            // NaN beats a silently wrong number, and survives the trip to pandas.
+            if (!spec.byCurrency) {
+                // amount / PV are in each flow's own currency and are not
+                // summable across them; an explicit NaN beats a wrong number.
+                a.mixedCurrency = true;
+                a.inflowAmount = a.outflowAmount = std::nan("");
+                a.presentValue = std::nan("");
+            }
+            result.push_back(a);
+        }
+        return result;
+    }
 
     //! Register trades from a kernel with frozen scope assignments
     std::vector<TradeId> registerTradesFromKernel(
@@ -1294,6 +1684,9 @@ protected:
 
         // Consolidate market inputs from this kernel
         consolidateMarketInputsFromKernel(kernel, kernelIndex);
+
+        // Register cashflow rows (no-op when the kernel recorded none).
+        registerCashflowsFromKernel(kernel, kernelIndex);
 
         // Build scope → kernel, scope → sensitivity, and trade → sensitivity mappings
         for (ScopeId scopeId : scopeIds) {
@@ -1364,6 +1757,42 @@ protected:
     std::shared_ptr<ConfigT> config_;
     KernelRecorderT kernelRecorder_;
     std::shared_ptr<ResultStorage> resultStorage_;
+
+    CashflowRegistry cashflowRegistry_;
+
+    // ── Cashflow FAST PATH state. Built ONCE at registration, read per tick. ──
+    //! Per kernel: flat bucket index for each (row, scope) entry, or -1 to skip.
+    //! Precomputing this is what keeps the tick loop free of string comparisons
+    //! and hash lookups - the grouping never changes, only the values do.
+    std::vector<std::vector<int32_t>> flowGroupKey_;
+    //! Per kernel: the cashflow_meta row each groupKey entry refers to.
+    std::vector<std::vector<int32_t>> flowGroupRow_;
+    //! Parallel to flowGroupRow_, but holding the index into kernelFlowIds_[k]
+    //! rather than the cashflow_meta row. THE TWO ARE NOT THE SAME NUMBER and
+    //! conflating them silently misattributes values: CashflowRegistry skips any
+    //! row whose trade never registered (a trade that failed to price), so the
+    //! compacted flow list is shorter than cashflow_meta and the two indexings
+    //! drift apart by the number of skipped rows from the first skip onward.
+    //! accumulateCashflows() wants the meta row; refreshFlowWeights() wants this.
+    std::vector<std::vector<int32_t>> flowGroupFlowIdx_;
+    //! Per kernel: the owning trade's weight for each entry. Rebuilt only when
+    //! setTradeWeight / cancelTrades runs, never per tick.
+    std::vector<std::vector<double>>  flowGroupWeight_;
+    //! Per kernel: FlowId of each cashflow_meta row (registration order).
+    std::vector<std::vector<FlowId>>  kernelFlowIds_;
+    //! Group definitions: flat index -> (scopeId, flowTypeIdx, currencyIdx).
+    std::vector<std::array<int32_t, 4>> cashflowGroupDef_;
+    std::map<std::array<int32_t, 4>, int32_t> cashflowGroupIndex_;
+    //! nGroups * 3 accumulators + nGroups counters, zeroed each calculate().
+    //! AND over every kernel's flag: one non-reconciling pack makes the whole
+    //! report non-reconciling, because the report is read as a whole.
+    bool cashflowsReconcile_ = true;
+    std::vector<double>  cashflowAcc_;
+    std::vector<int64_t> cashflowCount_;
+    bool flowWeightsDirty_ = true;
+    CashflowDetail lastCashflowDetail_ = CashflowDetail::None;
+    //! Per kernel, per output: replayed values. PerFlow only.
+    std::unordered_map<size_t, std::vector<double>> cachedFlowValues_;
 
     TradeRegistry tradeRegistry_;
     ScopeRegistry scopeRegistry_;
