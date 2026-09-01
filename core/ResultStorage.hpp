@@ -147,6 +147,16 @@ public:
     ) {
         (void)scopeId; (void)aggregates;
     }
+
+    //! Per-scope P&L roll-up. Defaulted to a no-op so every existing subclass
+    //! compiles untouched -- this arrived after the interface was in use.
+    virtual void storePnlAggregates(
+        int64_t calculationId,
+        const std::vector<ScopeId>& scopeIds,
+        const std::vector<PnlAggregate>& aggregates
+    ) {
+        (void)calculationId; (void)scopeIds; (void)aggregates;
+    }
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -472,6 +482,17 @@ public:
     int64_t valuePushCount()     const { return valuePushCount_; }
     int64_t aggregatePushCount() const { return aggregatePushCount_; }
 
+    void storePnlAggregates(int64_t calculationId,
+                            const std::vector<ScopeId>& scopeIds,
+                            const std::vector<PnlAggregate>& aggregates) override {
+        (void)calculationId;
+        for (size_t i = 0; i < scopeIds.size() && i < aggregates.size(); ++i)
+            pnlAggregates_[scopeIds[i]] = aggregates[i];
+        ++pnlPushCount_;
+    }
+    const std::unordered_map<ScopeId, PnlAggregate>& pnlAggregates() const { return pnlAggregates_; }
+    int64_t pnlPushCount() const { return pnlPushCount_; }
+
 private:
     struct CashflowSchema {
         std::vector<FlowId> flowIds; std::vector<TradeId> tradeIds;
@@ -484,6 +505,8 @@ private:
     std::unordered_map<int64_t, CashflowValues> cashflowValues_;
     std::unordered_map<ScopeId, std::vector<CashflowAggregate>> cashflowAggregates_;
     int64_t schemaPushCount_ = 0, valuePushCount_ = 0, aggregatePushCount_ = 0;
+    std::unordered_map<ScopeId, PnlAggregate> pnlAggregates_;
+    int64_t pnlPushCount_ = 0;
 
     struct ScopeData {
         double npv = 0.0;
