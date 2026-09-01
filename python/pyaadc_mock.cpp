@@ -205,6 +205,15 @@ PYBIND11_MODULE(aadc_valuation_worker, m) {
         .value("SCOPE_ONLY", CashflowDetail::ScopeOnly)
         .value("PER_FLOW",   CashflowDetail::PerFlow);
 
+    // The set_cashflow_fields() mask. Exported because it was int-only before,
+    // so callers had to hardcode 1/2/4 against a C++ header they do not have.
+    // Masking off PRESENT_VALUE_BASE stops the report reconciling to the NPV --
+    // get_cashflow_aggregates()["PartialCoverage"] reports that.
+    m.attr("FLOW_FIELD_AMOUNT")             = int(FlowFieldAmount);
+    m.attr("FLOW_FIELD_PRESENT_VALUE")      = int(FlowFieldPresentValue);
+    m.attr("FLOW_FIELD_PRESENT_VALUE_BASE") = int(FlowFieldPresentValueBase);
+    m.attr("FLOW_FIELDS_DEFAULT")           = int(FlowFieldsDefault);
+
     py::class_<CalculateOptions>(m, "CalculateOptions", py::module_local())
         .def(py::init<>())
         .def_readwrite("compute_risk", &CalculateOptions::computeRisk)

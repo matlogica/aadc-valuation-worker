@@ -679,9 +679,11 @@ public:
 
                     // Build output seeds: for each output in kernel k,
                     // if the trade belongs to this scope and is active, seed = weight; else 0
+                    // Only THIS kernel's trades, not every trade in the book.
                     std::vector<double> seeds(kernel->trade_outputs.size(), 0.0);
-                    tradeRegistry_.forEachTrade([&](TradeId /*tradeId*/, const TradeInfo& info) {
-                        if (info.kernelIndex == k) {
+                    if (k < kernelToTrades_.size()) {
+                        for (TradeId tid : kernelToTrades_[k]) {
+                            const auto& info = tradeRegistry_.getTradeInfo(tid);
                             for (ScopeId sid : info.scopeIds) {
                                 if (sid == scopeId) {
                                     seeds[info.outputIndex] = info.weight;
@@ -689,7 +691,7 @@ public:
                                 }
                             }
                         }
-                    });
+                    }
 
                     // Run reverse pass with scope-specific seeds
                     kernel->runReverse(seeds);
@@ -1478,20 +1480,7 @@ protected:
             });
         kernelFlowIds_[kernelIndex] = flowIds;
 
-        // Grow the accumulators with the group table. They are otherwise sized
-        // only inside calculate(), while cashflowGroupDef_ grows here -- so an
-        // addTrades() after a calculate() left getCashflowAggregates() and
-        // getCashflowPvBaseByScope() looping over the NEW group count while
-        // indexing the OLD, shorter buffers. That read out of bounds and did not
-        // crash, because allocator slack absorbed it: the worst kind, invisible
-        // in testing and a hard fault under ASAN or a hardened allocator.
-        //
-        // Zero-filled: the new groups legitimately hold nothing until the next
-        // calculate() fills them, which is a correct answer rather than a stale
-        // one from a previous tick.
         if (!kernel->cashflowsReconcileToNpv()) cashflowsReconcile_ = false;
-        cashflowAcc_.resize(cashflowGroupDef_.size() * kCashflowAccSlots, 0.0);
-        cashflowCount_.resize(cashflowGroupDef_.size() * kCashflowCountSlots, 0);
 
         // One entry per (row, scope) pair. A trade in N scopes contributes to
         // all N groups - the same double-count-on-overlap semantics scope NPV
@@ -1525,6 +1514,23 @@ protected:
                 fidx.push_back(static_cast<int32_t>(i));
             }
         }
+
+        // Grow the accumulators to match the group table.
+        //
+        // THIS MUST COME AFTER THE LOOP ABOVE, which is where cashflowGroupDef_
+        // actually grows. An earlier version sized them before it, and therefore
+        // to the OLD count, leaving the defect it was meant to fix fully live:
+        // getCashflowAggregates() and getCashflowPvBaseByScope() loop over
+        // cashflowGroupDef_.size() while indexing a shorter buffer. Measured
+        // with MALLOC_PERTURB_=170 after addTrades/calculate/addTrades adding
+        // two groups, the new groups' PresentValueBase read 7.04569804e-315 and
+        // nan -- heap garbage, and silent without a hardened allocator.
+        //
+        // Zero-filled: the new groups hold nothing until the next calculate()
+        // fills them, which is a correct answer rather than a stale one.
+        cashflowAcc_.resize(cashflowGroupDef_.size() * kCashflowAccSlots, 0.0);
+        cashflowCount_.resize(cashflowGroupDef_.size() * kCashflowCountSlots, 0);
+
         flowWeightsDirty_ = true;
 
         // STATIC schema push - once per pack. Pushed even if the tick loop only
@@ -1671,6 +1677,10 @@ protected:
             // Add trade to each scope
             scopeRegistry_.addTradeToScopes(scopeIds, tradeId);
 
+            if (kernelToTrades_.size() <= kernelIndex)
+                kernelToTrades_.resize(kernelIndex + 1);
+            kernelToTrades_[kernelIndex].push_back(tradeId);
+
             result.push_back(tradeId);
         }
 
@@ -1806,6 +1816,16 @@ protected:
 
     //! Scope → set of kernel indices that contain its trades
     std::unordered_map<ScopeId, std::set<size_t>> scopeToKernels_;
+
+    //! kernel index -> the trades recorded on that kernel.
+    /*! Maintained at registration so the risk loops can find a kernel's trades
+        directly. Without it, seeding kernel k meant scanning EVERY registered
+        trade to find the ones with kernelIndex == k, which is O(kernels x
+        trades) overall -- quadratic in the one-kernel-per-trade layout, where
+        kernels == trades. Measured on 50k FX forwards, one kernel each:
+        calculate(compute_risk) took 89.9s, and doubling the book quadrupled it
+        (12.5k: 5.7s, 25k: 23.4s, 50k: 89.9s). */
+    std::vector<std::vector<TradeId>> kernelToTrades_;
 
     //! Scope → set of sensitivity IDs relevant to it
     std::unordered_map<ScopeId, std::set<SensitivityId>> scopeToSensitivityIds_;

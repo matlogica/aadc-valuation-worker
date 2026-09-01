@@ -43,6 +43,7 @@ import pytest
 from aadc_valuation_worker import (
     AADCMockValuationWorker, CalculateOptions, CashflowDetail, FlowAmountField,
     MarketInputId, MockConfig,
+    FLOW_FIELD_AMOUNT, FLOW_FIELD_PRESENT_VALUE_BASE, FLOW_FIELDS_DEFAULT,
 )
 
 # One swap (fixed vs projected float) and one bond, so the assertions cover a
@@ -233,20 +234,58 @@ def test_the_same_trade_in_two_packs_is_not_counted_twice():
 def test_add_trades_after_calculate_does_not_read_a_stale_accumulator():
     """Group definitions grow in add_trades(); the accumulators were sized only
     in calculate(). Reading aggregates in between looped over the NEW group count
-    while indexing the OLD, shorter buffers — an out-of-bounds read that did not
-    crash because allocator slack absorbed it, and would fault under ASAN.
+    while indexing the OLD, shorter buffers.
+
+    Asserts on the out-of-bounds read ITSELF, not on the reconciliation after the
+    next calculate() — by then the resize has happened and the defect is
+    invisible. Groups added since the last calculate() have been priced into
+    nothing yet, so the only correct value for them is 0.0. Reading heap slack
+    instead does not crash, which is why this needs an explicit assert: with
+    MALLOC_PERTURB_=170 the new groups came back as 7.04569804e-315 and nan.
+
+    Identifies the new groups by KEY, not by position. rollUpCashflowAggregates
+    returns them from a std::map ordered by
+    (scopeId, flowTypeIdx, currencyIdx, payDateSerial), so new groups interleave
+    with old ones rather than appending. A positional tail slice only appeared to
+    work because a second trade of a *different* product interns new flow types
+    that happen to sort last; add a second trade of the same product with later
+    pay dates and the new groups land at indices [5..9, 15..20], so the slice
+    picks up already-priced rows and the test fails on correct code.
     """
+    def keyed(w):
+        a = w.get_cashflow_aggregates()
+        keys = list(zip([str(t) for t in a["FlowType"]],
+                        [str(c) for c in a["Currency"]],
+                        [int(d) for d in a["PayDateSerial"]]))
+        return a, dict(zip(keys, np.array(a["PresentValueBase"], dtype=float))), \
+               dict(zip(keys, np.array(a["InflowCount"], dtype=np.int64)))
+
     cfg = MockConfig(); cfg.build()
     w = AADCMockValuationWorker(cfg); w.set_record_cashflows(True)
     scope = w.register_aggregation_scope("DESK")
     opts = CalculateOptions(); opts.cashflow_detail = CashflowDetail.PER_FLOW
     w.add_trades("T1:Swap:1000000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", [scope])
     w.calculate(opts)
-    w.add_trades("T9:Bond:500000:0.03:USD-SOFR::15-Jan-2024:13-Jan-2029", [scope])
-    w.get_cashflow_aggregates()          # must not read past the accumulator
+    _, before_pv, _ = keyed(w)
+
+    # a second swap — same flow types, later pay dates — so the new groups
+    # interleave and a positional slice would not find them
+    w.add_trades("T2:Swap:500000:0.03:USD-SOFR::15-Jan-2024:13-Jan-2034", [scope])
+
+    _, pv, cnt = keyed(w)                      # the read that used to go OOB
+    fresh = [k for k in pv if k not in before_pv]
+    assert fresh, "fixture no longer adds a group; test is vacuous"
+
+    vals = np.array([pv[k] for k in fresh])
+    assert np.isfinite(vals).all(), f"unfilled groups read non-finite: {vals}"
+    assert (vals == 0.0).all(), f"unfilled groups read stale memory: {vals}"
+
+    counts = np.array([cnt[k] for k in fresh])
+    assert (counts == 0).all(), f"unfilled group counts read stale memory: {counts}"
+
     w.calculate(opts)
-    pv = np.array(w.get_flow_values(FlowAmountField.PRESENT_VALUE_BASE)).sum()
-    assert pv == pytest.approx(w.get_price_by_scope(scope), rel=1e-9)
+    pvsum = np.array(w.get_flow_values(FlowAmountField.PRESENT_VALUE_BASE)).sum()
+    assert pvsum == pytest.approx(w.get_price_by_scope(scope), rel=1e-9)
 
 
 def test_incomplete_capture_is_flagged_not_silent():
@@ -280,6 +319,57 @@ def test_incomplete_capture_is_flagged_not_silent():
     pv, npv, flags = run(True)
     assert not flags.any(), "complete report wrongly marked partial"
     assert pv == pytest.approx(npv, rel=1e-9)
+
+
+def test_masking_the_pv_field_is_flagged_as_not_reconciling():
+    """The reconcile flag must account for the FIELD MASK, not just the filters.
+
+    PresentValueBase is only marked as a kernel output when the caller asks for
+    it. Mask it off and the flow rows keep whatever value they had at RECORDING
+    time, because readFlowValue() has no output slot to read and falls back to
+    the recorded one. So sum(PV base) freezes while the NPV moves with the
+    market — the report silently stops reconciling.
+
+    That is precisely what the flag exists to rule out, and it did not cover
+    this case: measured with cashflowFields = Amount only, the sum stayed at
+    89,396.46 while the NPV went to 79,492.43 after a tick, and the report was
+    still flagged as guaranteed to reconcile.
+    """
+    def run(mask):
+        cfg = MockConfig(); cfg.build()
+        w = AADCMockValuationWorker(cfg)
+        w.set_record_cashflows(True)
+        w.set_include_past_cashflows(True)
+        w.set_cashflow_fields(mask)
+        scope = w.register_aggregation_scope("DESK")
+        w.add_trades("T1:Swap:1000000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", [scope])
+        opts = CalculateOptions(); opts.cashflow_detail = CashflowDetail.PER_FLOW
+        w.calculate(opts)
+        partial = np.array(w.get_cashflow_aggregates()["PartialCoverage"])
+        return w, scope, opts, partial
+
+    # full mask: PV base is an output, the report reconciles and says so
+    w, scope, opts, partial = run(FLOW_FIELDS_DEFAULT)
+    assert not partial.any(), "complete report wrongly flagged partial"
+    pv = np.array(w.get_flow_values(FlowAmountField.PRESENT_VALUE_BASE)).sum()
+    assert pv == pytest.approx(w.get_price_by_scope(scope), rel=1e-9)
+
+    # Any masked-off summed column breaks reconciliation, and must be flagged.
+    # Not just the PV base: markField() early-returns for every cleared bit, so
+    # that column keeps its recording-time value and freezes while the NPV moves.
+    # Measured on this swap after a +100bp tick (NPV 89,396.46 -> 40,815.79):
+    #   PVB only    -> Amount and PV both frozen
+    #   PVB|Amount  -> PV frozen
+    # both of which a PVB-only guard reported as clean.
+    for mask, label in ((FLOW_FIELD_AMOUNT,                        "Amount only"),
+                        (FLOW_FIELD_PRESENT_VALUE_BASE,            "PV base only"),
+                        (FLOW_FIELD_PRESENT_VALUE_BASE
+                         | FLOW_FIELD_AMOUNT,                      "PV base + Amount")):
+        _, _, _, partial = run(mask)
+        assert partial.all(), (
+            f"{label}: a summed column is masked off, but the report still "
+            f"claims it reconciles"
+        )
 
 
 def test_cancelled_trades_do_not_inflate_flow_counts():
