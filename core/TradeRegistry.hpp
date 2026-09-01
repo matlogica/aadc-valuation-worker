@@ -276,6 +276,9 @@ private:
         info.weight = 1.0;
         info.cancelled = false;
         info.scopeIds = scopeIds;
+        // Registration order == dense slot. trades_ never shrinks, so this is
+        // stable and contiguous over [0, totalCount).
+        info.denseSlot = trades_.size();
 
         trades_[tradeId] = std::move(info);
         stringToId_[stringId] = tradeId;

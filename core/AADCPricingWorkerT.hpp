@@ -9,6 +9,7 @@
 
 #include "CommonTypes.hpp"
 #include "ResultStorage.hpp"
+#include "KernelThreadPool.hpp"
 #include "TradeRegistry.hpp"
 #include "ScopeRegistry.hpp"
 #include "MarketInputRegistry.hpp"
@@ -16,7 +17,11 @@
 #include "CashflowRegistry.hpp"
 #include "CashflowBackend.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdint>
+#include <exception>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -25,6 +30,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -129,6 +135,102 @@ public:
     // ═══════════════════════════════════════════════════════════════════
 
     //! Add trades from data string and record kernel
+    //! Trades per recorded kernel on the incremental path. 1 = record every
+    //! add_trades call on its own, which is the default and today's behaviour.
+    /*! WHY BATCH. A kernel is not free per TRADE, it is free per KERNEL: each
+        one carries its own tape, its own workspace, and its own copy of the
+        marked market universe. A live feed that adds one trade at a time
+        therefore pays that fixed cost once per trade. Batching ten trades into
+        one kernel amortises it tenfold.
+
+        WHAT IT COSTS YOU. Trades are not registered until their batch records,
+        so addTrades() returns the ids of whatever it actually recorded -- which
+        is an EMPTY vector while a batch is still filling, and the whole batch's
+        ids on the call that closes it. calculate() flushes first, so a caller
+        can never observe a half-batched book; but a caller that wants an id
+        back from every call must either leave this at 1 or call
+        flushPendingTrades() itself.
+
+        Only trades sharing a scope set can share a kernel:
+        registerTradesFromKernel applies ONE scope list to every trade in the
+        kernel. A call whose scopes differ from the pending batch flushes it
+        first, so alternating scopes degrade to no batching rather than to
+        mis-assigned scopes. */
+    void setTradeBatchSize(size_t n) { tradeBatchSize_ = n ? n : 1; }
+    size_t tradeBatchSize() const { return tradeBatchSize_; }
+
+    //! Compile a kernel as soon as its batch is FULL ("sealed").
+    /*! A kernel is immutable once recorded, so a full batch is the natural
+        point to install compiled code: it will never grow. A PARTIAL batch --
+        the tail of a live feed, flushed by calculate() or by hand -- is left
+        interpreted, because that tail is re-recorded far more often than it is
+        replayed and compilation is not free.
+
+        Requires the kernel type to provide compileKernel(); backends that
+        cannot compile report compiled=false and simply keep interpreting. */
+    void setCompileSealedKernels(bool on) { compileSealed_ = on; }
+
+    //! Which compile backend to install; negative means "ask the host".
+    /*! The core stays backend-agnostic, so the sentinel is resolved by the
+        KERNEL, which knows the SDK. Do NOT set a literal backend id here
+        unless you have a specific reason: the scalar JIT ids are arch-paired
+        and hardcoding one is wrong on the other arch (aadc-ng issue #659 --
+        16 on aarch64 installs zero segments, silently). */
+    void setCompileBackend(int backend) { compileBackend_ = backend; }
+    int compileBackend() const { return compileBackend_; }
+    bool compileSealedKernels() const { return compileSealed_; }
+
+    //! Kernels sealed with compiled code so far, and the segment counts.
+    size_t compiledKernelCount() const { return compiledKernels_; }
+    uint64_t compiledForwardSegments() const { return compiledFwdSegs_; }
+    uint64_t compiledReverseSegments() const { return compiledRevSegs_; }
+
+    //! Per-add_trades progress chatter. OFF by default.
+    /*! These were unconditional std::cout, three lines per addTrades() call.
+        That is fine for a handful of calls and a real cost on the incremental
+        path: loading 1.5M trades in batches of ten emitted 450,000 lines from
+        inside the recording loop. Diagnostics belong behind a switch, not in
+        the hot path. */
+    void setVerbose(bool on) { verbose_ = on; }
+    bool verbose() const { return verbose_; }
+
+    //! Trades parsed but not yet recorded into a kernel.
+    size_t pendingTradeCount() const { return pendingParser_ ? pendingParser_->size() : 0; }
+
+    //! Record whatever is pending right now and return its trade ids.
+    //! Drop the pending batch without recording it; returns how many were lost.
+    /*! THE ESCAPE HATCH for commit-on-success. Because a failed record now
+        LEAVES the batch pending rather than destroying it, a trade that can
+        never record would otherwise be retried by every flush -- and
+        calculate() flushes first, so one unbuildable trade would throw on
+        every subsequent tick and wedge the feed.
+
+        That is the deliberate trade: loud and recoverable beats silent and
+        wrong. This is the recovery. A caller that catches a flush failure can
+        discard the batch and carry on, having been told exactly how many
+        trades it gave up. */
+    size_t discardPendingTrades() {
+        const size_t n = pendingTradeCount();
+        pendingParser_.reset();
+        pendingScopeIds_.clear();
+        return n;
+    }
+
+    std::vector<TradeId> flushPendingTrades() {
+        if (!pendingParser_ || pendingParser_->empty()) {
+            pendingParser_.reset();
+            pendingScopeIds_.clear();
+            return {};
+        }
+        // Same discipline as the drain: record BEFORE clearing the member, so a
+        // throw leaves the batch recoverable rather than destroyed on the way
+        // out. calculate() calls this, so a failure here surfaces on the tick.
+        auto ids = recordAndRegister(*pendingParser_, pendingScopeIds_);
+        pendingParser_.reset();
+        pendingScopeIds_.clear();
+        return ids;
+    }
+
     std::vector<TradeId> addTrades(const std::string& tradesData,
                                    const std::vector<ScopeId>& scopeIds = {}) {
         std::vector<ScopeId> effectiveScopeIds = scopeIds;
@@ -143,29 +245,73 @@ public:
             }
         }
 
-        // Parse portfolio
-        PortfolioParserT parser(config_);
-        parser.parse(tradesData);
+        // ── Immediate path (default) ────────────────────────────────────
+        if (tradeBatchSize_ <= 1) {
+            // Flush first, exactly as addTradesWithIds does and for the same
+            // reason: a trade sitting in the pending batch is not in
+            // tradeRegistry_ yet, so recording the same string id immediately
+            // would register it here, and the LATER flush would then hit
+            // "already registered, skipping" -- dropping that trade's original
+            // scope filing and pushing an empty kernel that every subsequent
+            // tick replays. Reachable by changing the batch size between calls.
+            flushPendingTrades();
 
-        if (parser.empty()) {
-            std::cout << "AADCPricingWorkerT::addTrades: No trades in data" << std::endl;
-            return {};
+            PortfolioParserT parser(config_);
+            parser.parse(tradesData);
+
+            if (parser.empty()) {
+                if (verbose_) std::cout << "AADCPricingWorkerT::addTrades: No trades in data" << std::endl;
+                return {};
+            }
+
+            if (verbose_) std::cout << "AADCPricingWorkerT::addTrades: Parsed " << parser.size() << " trades" << std::endl;
+            return recordAndRegister(parser, effectiveScopeIds);
         }
 
-        std::cout << "AADCPricingWorkerT::addTrades: Parsed " << parser.size() << " trades" << std::endl;
+        // ── Batched path ────────────────────────────────────────────────
+        // A scope change closes the current batch: one kernel carries one scope
+        // list, so mixing them here would silently file trades under the wrong
+        // scope. Flushing is the safe direction -- it costs a kernel, not a
+        // wrong answer.
+        std::vector<TradeId> flushed;
+        if (pendingParser_ && pendingScopeIds_ != effectiveScopeIds)
+            flushed = flushPendingTrades();
 
-        // Record kernel (also builds the portfolio inside the recording session)
-        auto kernel = kernelRecorder_.record(parser);
-        if (!kernel) {
-            throw std::runtime_error("AADCPricingWorkerT::addTrades: Failed to record kernel");
+        if (!pendingParser_) {
+            pendingParser_ = std::make_unique<PortfolioParserT>(config_);
+            pendingScopeIds_ = effectiveScopeIds;
         }
+        pendingParser_->appendParse(tradesData);
 
-        // Store kernel
-        size_t kernelIndex = kernels_.size();
-        kernels_.push_back(kernel);
-
-        // Register trades
-        return registerTradesFromKernel(kernel, kernelIndex, {}, effectiveScopeIds);
+        // Cap kernel size at the batch, however the trades arrived. A burst of
+        // 10k in ONE call must still become 10k/batch kernels, not one fat one:
+        // per-trade risk drives one reverse per trade over the WHOLE kernel
+        // tape, so kernel size enters that cost quadratically. Measured on the
+        // mock at 4000 trades, per-trade risk: 15.3 ms at 1 trade/kernel
+        // against 135.5 ms at 100 -- same trades, same maths.
+        while (pendingParser_->size() >= tradeBatchSize_) {
+            // COMMIT ON SUCCESS. Copy the chunk, record it, and only then drop
+            // it from the pending batch. recordAndRegister() is the one thing
+            // here that can throw (a null kernel, or the backend's own build
+            // failing), and it throws before mutating kernels_ or the registry
+            // -- so leaving the batch intact until it returns means a failure
+            // costs nothing. Removing first would destroy those trades on the
+            // way out, silently, along with the ids of chunks already recorded
+            // in this same call.
+            auto chunk = pendingParser_->copyFirst(tradeBatchSize_);
+            // The immediate path guards on empty(); this one must too, or a
+            // zero-trade kernel gets pushed and then forwarded over by every
+            // later calculate(), forever.
+            if (!chunk || chunk->empty()) break;
+            auto justRecorded = recordAndRegister(*chunk, pendingScopeIds_, /*sealed=*/true);
+            pendingParser_->dropFirst(tradeBatchSize_);        // commit
+            flushed.insert(flushed.end(), justRecorded.begin(), justRecorded.end());
+        }
+        if (pendingParser_->empty()) {
+            pendingParser_.reset();
+            pendingScopeIds_.clear();
+        }
+        return flushed;
     }
 
     //! Add trades from file
@@ -184,6 +330,15 @@ public:
     std::vector<TradeId> addTradesWithIds(const std::string& tradesData,
                                           const std::vector<TradeId>& tradeIds,
                                           const std::vector<ScopeId>& scopeIds = {}) {
+        // Close any pending batch FIRST. A trade sitting in the batch is not in
+        // tradeRegistry_ yet, so the id-collision check below cannot see it: a
+        // pending "T1" followed by addTradesWithIds("T1") would register the
+        // second copy, and the later flush would then silently drop the first
+        // (registerTradesFromKernel skips ids it already has) leaving an orphan
+        // kernel output behind. Flushing also keeps kernel indices in arrival
+        // order.
+        flushPendingTrades();
+
         std::vector<ScopeId> effectiveScopeIds = scopeIds;
         if (effectiveScopeIds.empty()) {
             effectiveScopeIds.push_back(DEFAULT_SCOPE_ID);
@@ -201,7 +356,7 @@ public:
         parser.parse(tradesData);
 
         if (parser.empty()) {
-            std::cout << "AADCPricingWorkerT::addTradesWithIds: No trades in data" << std::endl;
+            if (verbose_) std::cout << "AADCPricingWorkerT::addTradesWithIds: No trades in data" << std::endl;
             return {};
         }
 
@@ -220,7 +375,7 @@ public:
             }
         }
 
-        std::cout << "AADCPricingWorkerT::addTradesWithIds: Parsed " << parser.size() << " trades" << std::endl;
+        if (verbose_) std::cout << "AADCPricingWorkerT::addTradesWithIds: Parsed " << parser.size() << " trades" << std::endl;
 
         // Record kernel (also builds the portfolio inside the recording session)
         auto kernel = kernelRecorder_.record(parser);
@@ -228,12 +383,16 @@ public:
             throw std::runtime_error("AADCPricingWorkerT::addTradesWithIds: Failed to record kernel");
         }
 
-        // Store kernel
-        size_t kernelIndex = kernels_.size();
+        // Register against the index the kernel WILL have, and publish the
+        // kernel only if that returned -- same ordering as recordAndRegister,
+        // for the same reason. This path had been left on the old ordering,
+        // where a strict-mode throw leaves an orphan kernel that calculate()
+        // forwards over every tick with a half-filled input mapping.
+        const size_t kernelIndex = kernels_.size();
+        auto ids = registerTradesFromKernel(kernel, kernelIndex, tradeIds, effectiveScopeIds);
         kernels_.push_back(kernel);
-
-        // Register trades with user-provided IDs
-        return registerTradesFromKernel(kernel, kernelIndex, tradeIds, effectiveScopeIds);
+        runDeferredStorage();
+        return ids;
     }
 
     //! Add trades from file with user-provided IDs
@@ -550,29 +709,53 @@ public:
     // Calculation
     // ═══════════════════════════════════════════════════════════════════
 
+    //! How many threads the reverse passes inside calculate() may use.
+    /*! DEFAULT IS 1 AND MUST STAY 1. A worker embedded in a larger process has
+        no way of knowing how many cores it is entitled to -- ORE itself is
+        often already running a thread pool around it -- so silently grabbing
+        hardware_concurrency() would oversubscribe a machine that was fine
+        before an upgrade. The caller opts in.
+
+        Threads partition KERNELS, never trades. Each kernel owns exactly one
+        aadc-ng workspace and every replay writes into it, so two threads
+        seeding two trades that share a kernel would race on the same value and
+        adjoint planes. Partitioning by kernel also keeps AADCT0LiveRiskKernel's
+        `values_current` forward-hoist flag correct: it is per kernel, so the
+        one thread that owns the kernel is the only one that reads or clears it.
+
+        n == 0 means std::thread::hardware_concurrency() -- still an explicit
+        request, not a default. */
+    void setRiskThreadCount(size_t n) { riskThreadCount_ = n; }
+
+    //! Configured thread count (0 = "as many as the hardware reports").
+    size_t riskThreadCount() const { return riskThreadCount_; }
+
     //! Run forward pricing calculation with options
     void calculate(const CalculateOptions& options = {}) {
         int64_t calcStartMs = epochMs();
+
+        // A batch still filling holds real trades that are not on any tape yet.
+        // Pricing around them would quietly report a book missing its most
+        // recent adds, so close the batch first. This is why the batched path
+        // is safe to leave on: the only thing a caller loses is the ids coming
+        // back from every individual call, never a trade.
+        flushPendingTrades();
 
         if (kernels_.empty()) {
             throw std::runtime_error("AADCPricingWorkerT::calculate: no kernels recorded");
         }
 
-        cachedTradePrices_.clear();
+        // Per-trade tables are sized/zeroed below once we know what was asked
+        // for; sizing them here would allocate for reports nobody requested.
         cachedScopePrices_.clear();
         cachedScopeSensitivities_.clear();
         scopesWithPrices_.clear();
         scopesWithRisk_.clear();
-        tradesWithRisk_.clear();
-        cachedTradeSensitivities_.clear();
+        buildSensitivitySlots();
+        resetTradeTables(options.tradeLevel, options.tradeLevelRisk);
 
         // Determine which scopes to calculate
-        std::vector<ScopeId> targetScopes;
-        if (options.scopeIds.empty()) {
-            targetScopes = scopeRegistry_.getAllScopeIds();
-        } else {
-            targetScopes = options.scopeIds;
-        }
+        const std::vector<ScopeId> targetScopes = resolveTargetScopes(options);
 
         // Determine which kernels to run
         std::set<size_t> kernelsToRun;
@@ -598,9 +781,24 @@ public:
             cachedFlowValues_.clear();
         }
 
-        // Run forward pass for each relevant kernel; cache results per kernel
-        std::unordered_map<size_t, std::vector<double>> kernelResults;
-        for (size_t k : kernelsToRun) {
+        // Run forward pass for each relevant kernel; cache results per kernel.
+        //
+        // THREADED over the same unit as the risk reverses: one KERNEL per work
+        // item. Each kernel owns its workspace, and setInputValue()/runForward()
+        // write nothing but that workspace and the kernel's own
+        // `values_current` flag, so kernel-exclusive ownership is the whole
+        // safety argument -- the same one setRiskThreadCount() documents.
+        // marketInputRegistry_.computeKernelValue() is a const read.
+        //
+        // kernelsToRun is a std::set, so this vector is in ASCENDING kernel
+        // order -- the order the old serial loop used. Everything that
+        // accumulates into a shared running sum below walks it in that order,
+        // single-threaded, so no float addition is reassociated.
+        const std::vector<size_t> runOrder(kernelsToRun.begin(), kernelsToRun.end());
+        std::vector<std::vector<double>> resultsByItem(runOrder.size());
+
+        parallelOverKernels(runOrder.size(), [&](size_t w) {
+            const size_t k = runOrder[w];
             auto& kernel = kernels_[k];
             auto& mapping = kernelInputToConsolidated_[k];
 
@@ -612,7 +810,23 @@ public:
             }
 
             // Run kernel forward pass
-            kernelResults[k] = kernel->runForward();
+            resultsByItem[w] = kernel->runForward();
+        });
+
+        std::unordered_map<size_t, std::vector<double>> kernelResults;
+        kernelResults.reserve(runOrder.size());
+        for (size_t w = 0; w < runOrder.size(); ++w)
+            kernelResults[runOrder[w]] = std::move(resultsByItem[w]);
+
+        // Cashflow accumulation stays SERIAL and in ascending kernel order.
+        // cashflowAcc_/cashflowCount_ are shared running sums, so threading
+        // this would reassociate the additions and make the report depend on
+        // how the scheduler happened to split the kernels -- the same reason
+        // the scope-sensitivity fold below is serial. It only READS the
+        // workspaces the parallel phase already filled, so it is free to run
+        // after all of them.
+        for (size_t k : runOrder) {
+            auto& kernel = kernels_[k];
 
             // Cashflows are marked OUTPUTS: this reads the workspace the
             // forward pass just filled. Every market tick refreshes the flows
@@ -640,10 +854,16 @@ public:
 
         // Cache trade-level prices (if tradeLevel is on)
         if (options.tradeLevel) {
+            // Set INSIDE the callback, so the flag means "a price was written",
+            // not "a price was requested". A scope filter that matches no
+            // kernel leaves every slot unwritten; claiming results then made
+            // getPrices() return an all-zero book where it used to throw.
             tradeRegistry_.forEachTrade([&](TradeId tradeId, const TradeInfo& info) {
                 auto kIt = kernelResults.find(info.kernelIndex);
                 if (kIt != kernelResults.end()) {
-                    cachedTradePrices_[tradeId] = kIt->second[info.outputIndex];
+                    tradePriceFlat_[info.denseSlot] = kIt->second[info.outputIndex];
+                    tradeHasPrice_[info.denseSlot] = 1;
+                    anyTradePrice_ = true;
                 }
             });
         }
@@ -663,92 +883,227 @@ public:
             scopesWithPrices_.insert(scopeId);
         }
 
-        // Risk computation: reverse pass per scope
+        // Risk computation: one reverse pass per (kernel, scope) pair.
+        //
+        // When threaded, the work is REGROUPED BY KERNEL before it is handed
+        // out: a kernel's workspace is written by every replay on it, so a
+        // kernel is the unit of exclusive ownership, and the natural
+        // scope-outer walk would hand the same kernel to two threads whenever
+        // it carries trades from two scopes.
+        //
+        // The reverses then run in parallel but the ACCUMULATION does not,
+        // because scopeSensitivities is a genuinely shared running sum and
+        // float addition is not associative: merging per-thread partials would
+        // give a result that depends on how the scheduler happened to split the
+        // kernels. So each (kernel, scope) reverse stages its own nonzeros and
+        // a serial pass folds them back in the original order -- byte for byte
+        // the order the single-threaded loop used. See mergeScopeRiskStage().
         if (options.computeRisk) {
+            // The work list is built in the OLD traversal order -- scope outer,
+            // ascending kernel inner -- and kept that way. That is what makes
+            // the merge a straight linear walk with no lookup: entry e always
+            // belongs to the same (scope, kernel) it did single-threaded, and
+            // one scope's entries are contiguous. Only the ORDER THREADS VISIT
+            // IT is permuted, through srOrder.
+            std::vector<std::pair<size_t, ScopeId>> srWork;
+            //! Staged, not inserted into scopesWithRisk_ yet -- see below.
+            std::vector<ScopeId> srScopes;
             for (ScopeId scopeId : targetScopes) {
-                auto& scopeSensitivities = cachedScopeSensitivities_[scopeId];
+                // Created unconditionally, exactly as the old loop did: a target
+                // scope with no kernels still gets an (empty) entry.
+                (void)cachedScopeSensitivities_[scopeId];
 
-                // Find kernels relevant to this scope
                 auto scopeKernelsIt = scopeToKernels_.find(scopeId);
                 if (scopeKernelsIt == scopeToKernels_.end()) continue;
 
                 for (size_t k : scopeKernelsIt->second) {
                     if (kernelsToRun.count(k) == 0) continue;
+                    srWork.emplace_back(k, scopeId);
+                }
+                srScopes.push_back(scopeId);
+            }
 
-                    auto& kernel = kernels_[k];
-
-                    // Build output seeds: for each output in kernel k,
-                    // if the trade belongs to this scope and is active, seed = weight; else 0
-                    // Only THIS kernel's trades, not every trade in the book.
+            if (effectiveThreadCount(srWork.size()) <= 1) {
+                // SERIAL FAST PATH, and not an optimisation for its own sake.
+                // Staging exists ONLY so that several threads can produce
+                // contributions that are folded back in a fixed order; with one
+                // thread there is nothing to fold. Taking the general path
+                // anyway charges every existing single-threaded caller for the
+                // permutation, one vector per (kernel, scope) entry and a
+                // second pass over all of it -- measured ~20% on the scope-risk
+                // block at 200k FX forwards, for a feature they did not turn
+                // on. srWork is already in the old traversal order, so this
+                // walk IS the old loop.
+                for (const auto& entry : srWork) {
+                    auto& kernel = kernels_[entry.first];
                     std::vector<double> seeds(kernel->trade_outputs.size(), 0.0);
-                    if (k < kernelToTrades_.size()) {
-                        for (TradeId tid : kernelToTrades_[k]) {
-                            const auto& info = tradeRegistry_.getTradeInfo(tid);
-                            for (ScopeId sid : info.scopeIds) {
-                                if (sid == scopeId) {
-                                    seeds[info.outputIndex] = info.weight;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    // Run reverse pass with scope-specific seeds
+                    buildScopeSeeds(entry.first, entry.second, seeds);
                     kernel->runReverse(seeds);
 
-                    // Accumulate sensitivities
+                    auto& scopeSensitivities = cachedScopeSensitivities_[entry.second];
                     for (size_t i = 0; i < kernel->market_inputs.size(); ++i) {
                         double sens = kernel->getSensitivity(i);
                         if (sens == 0.0) continue;
+                        SensitivityId sensiId =
+                            sensitivityRegistry_.getSensitivityId(kernel->market_inputs[i].first);
+                        if (sensiId != SensitivityId()) scopeSensitivities[sensiId] += sens;
+                    }
+                }
+            } else {
+                // Group the work by kernel so a kernel -- and therefore its
+                // single workspace -- is touched by one thread only.
+                // stable_sort on an index PERMUTATION, not on srWork itself, so
+                // the merge order above survives untouched.
+                std::vector<uint32_t> srOrder(srWork.size());
+                for (uint32_t i = 0; i < srOrder.size(); ++i) srOrder[i] = i;
+                std::stable_sort(srOrder.begin(), srOrder.end(),
+                                 [&](uint32_t a, uint32_t b) {
+                                     return srWork[a].first < srWork[b].first;
+                                 });
+                std::vector<size_t> srGroup;   // start of each kernel's run in srOrder
+                for (size_t p = 0; p < srOrder.size(); ++p) {
+                    if (p == 0 || srWork[srOrder[p]].first != srWork[srOrder[p - 1]].first)
+                        srGroup.push_back(p);
+                }
+                srGroup.push_back(srOrder.size());
 
-                        const std::string& name = kernel->market_inputs[i].first;
-                        SensitivityId sensiId = sensitivityRegistry_.getSensitivityId(name);
-                        if (sensiId != SensitivityId()) {
-                            scopeSensitivities[sensiId] += sens;
+                // Compact sensitivity slots: the staged pairs carry a dense
+                // slot rather than a SensitivityId, so the serial merge is an
+                // array increment and not a hash probe. Without this the merge
+                // would cost the same millions of unordered_map lookups the
+                // accumulation costs, and Amdahl would eat most of the win.
+                buildSensitivitySlots();
+
+                std::vector<std::vector<std::pair<uint32_t, double>>> srStage(srWork.size());
+
+                parallelOverKernels(srGroup.size() - 1, [&](size_t g) {
+                    const size_t k = srWork[srOrder[srGroup[g]]].first;
+                    auto& kernel = kernels_[k];
+                    const std::vector<int32_t> inputSlot = kernelInputSlots(*kernel);
+
+                    std::vector<double> seeds(kernel->trade_outputs.size(), 0.0);
+                    for (size_t p = srGroup[g]; p < srGroup[g + 1]; ++p) {
+                        const size_t e = srOrder[p];
+                        buildScopeSeeds(k, srWork[e].second, seeds);
+                        kernel->runReverse(seeds);
+
+                        auto& staged = srStage[e];
+                        staged.reserve(kernel->market_inputs.size());
+                        for (size_t i = 0; i < kernel->market_inputs.size(); ++i) {
+                            double sens = kernel->getSensitivity(i);
+                            if (sens == 0.0) continue;
+                            if (inputSlot[i] < 0) continue;
+                            staged.emplace_back(static_cast<uint32_t>(inputSlot[i]), sens);
                         }
                     }
-                }
-                scopesWithRisk_.insert(scopeId);
+                });
+
+                mergeScopeRiskStage(targetScopes, srWork, srStage);
             }
+
+            // Marked VALID only now. Setting it in the prepass above -- before
+            // a single reverse had run -- meant a caller who catches a replay
+            // failure passes the scopesWithRisk_ gate in
+            // getScopeSensitivityValues/getScopeBucketValues and reads an
+            // all-zero vector as a real answer. Unlike the per-trade path
+            // there is no second flag to refuse on, so the gate has to be the
+            // thing that moves. The empty cachedScopeSensitivities_ entry is
+            // still created in the prepass, unconditionally, as before.
+            for (ScopeId scopeId : srScopes) scopesWithRisk_.insert(scopeId);
         }
 
-        // Trade-level risk computation: one reverse pass per trade
+        // Trade-level risk computation: one reverse pass per trade, kernels
+        // partitioned across threads.
+        //
+        // No merge step and no per-thread buffers here: every trade's
+        // sensitivity map is written by exactly one reverse, so the destination
+        // nodes can be created SERIALLY up front and then filled in place.
+        // std::unordered_map guarantees reference stability for elements, so
+        // the pointers survive; what is not safe is the insert itself, which is
+        // why the prepass does all of it before any thread starts. The same
+        // applies to tradesWithRisk_ -- membership is fully decided by
+        // kernelsToRun and the weight, both known before the parallel region.
         if (options.tradeLevelRisk) {
-            // Collect trades from target scopes
+            // Collect trades from target scopes.
+            //
+            // Skipped entirely when every scope is targeted: addTrades()
+            // requires at least one scope, so the union over ALL scopes is
+            // simply every registered trade, and kernelToTrades_ already
+            // enumerates exactly those. Building the set anyway meant a
+            // million-entry unordered_set and a probe per trade to rediscover
+            // that nothing is excluded -- pure overhead on the default call.
+            const bool allTradesTargeted = options.scopeIds.empty();
             std::unordered_set<TradeId> targetTrades;
-            for (ScopeId scopeId : targetScopes) {
-                auto tradeIds = scopeRegistry_.getTradesInScope(scopeId);
-                targetTrades.insert(tradeIds.begin(), tradeIds.end());
+            if (!allTradesTargeted) {
+                for (ScopeId scopeId : targetScopes) {
+                    auto tradeIds = scopeRegistry_.getTradesInScope(scopeId);
+                    targetTrades.insert(tradeIds.begin(), tradeIds.end());
+                }
             }
 
-            for (TradeId tradeId : targetTrades) {
-                const auto& info = tradeRegistry_.getTradeInfo(tradeId);
-                size_t k = info.kernelIndex;
-                if (kernelsToRun.count(k) == 0) continue;
-                if (info.weight == 0.0) continue;  // skip cancelled trades
+            struct TradeRiskItem {
+                size_t outputIndex;
+                double weight;
+                double* out;        //!< start of this trade's dense slice
+                size_t denseSlot;   //!< so the flag is set WITH the write
+            };
+            std::vector<size_t> trKernels;
+            std::vector<std::vector<TradeRiskItem>> trItems;
 
-                auto& kernel = kernels_[k];
+            for (size_t k : kernelsToRun) {
+                if (k >= kernelToTrades_.size()) continue;
+                std::vector<TradeRiskItem> items;
+                for (TradeId tradeId : kernelToTrades_[k]) {
+                    if (!allTradesTargeted && targetTrades.count(tradeId) == 0) continue;
+                    const auto& info = tradeRegistry_.getTradeInfo(tradeId);
+                    if (info.weight == 0.0) continue;  // skip cancelled trades
+                    items.push_back({info.outputIndex, info.weight,
+                                     tradeSensFlat_.data() + info.denseSlot * sensStride_,
+                                     info.denseSlot});
+                }
+                if (items.empty()) continue;
+                trKernels.push_back(k);
+                trItems.push_back(std::move(items));
+            }
 
-                // Build seeds: all zeros except this trade's output
+            parallelOverKernels(trKernels.size(), [&](size_t w) {
+                auto& kernel = kernels_[trKernels[w]];
+                // Resolved ONCE per kernel rather than once per trade: the
+                // market-input names of a kernel do not change between its
+                // trades, and at 10 trades/kernel this deletes 9 of every 10
+                // string hashes without touching a single value.
+                const std::vector<int32_t> inputSlot = kernelInputSlots(*kernel);
+
                 std::vector<double> seeds(kernel->trade_outputs.size(), 0.0);
-                seeds[info.outputIndex] = info.weight;
+                for (const TradeRiskItem& item : trItems[w]) {
+                    // Build seeds: all zeros except this trade's output
+                    seeds[item.outputIndex] = item.weight;
+                    kernel->runReverse(seeds);
+                    seeds[item.outputIndex] = 0.0;
 
-                kernel->runReverse(seeds);
-
-                // Accumulate sensitivities for this trade
-                auto& tradeSens = cachedTradeSensitivities_[tradeId];
-                for (size_t i = 0; i < kernel->market_inputs.size(); ++i) {
-                    double sens = kernel->getSensitivity(i);
-                    if (sens == 0.0) continue;
-
-                    const std::string& name = kernel->market_inputs[i].first;
-                    SensitivityId sensiId = sensitivityRegistry_.getSensitivityId(name);
-                    if (sensiId != SensitivityId()) {
-                        tradeSens[sensiId] += sens;
+                    // Accumulate sensitivities for this trade
+                    // Flag set here, not in the prepass. Marking a trade
+                    // "has risk" before its reverse has run means a caller who
+                    // catches a replay failure reads all-zero sensitivities
+                    // flagged as valid, where the old code refused them.
+                    tradeHasRisk_[item.denseSlot] = 1;
+                    double* tradeSens = item.out;
+                    for (size_t i = 0; i < kernel->market_inputs.size(); ++i) {
+                        double sens = kernel->getSensitivity(i);
+                        if (sens == 0.0) continue;
+                        if (inputSlot[i] < 0) continue;
+                        tradeSens[inputSlot[i]] += sens;
                     }
                 }
-                tradesWithRisk_.insert(tradeId);
-            }
+            });
+
+            // Set with the per-trade flags, not in the prepass. Left in the
+            // prepass it could be true with no flag set at all -- if every
+            // kernel's reverse threw, the coarse gate said "trade risk was
+            // computed" and the per-trade refusal then reported the trade as
+            // "not included in the last calculate()", which is the wrong
+            // diagnosis for a trade that WAS included and failed.
+            if (!trKernels.empty()) anyTradeRisk_ = true;
         }
 
         marketInputRegistry_.clearDirty();
@@ -771,7 +1126,7 @@ public:
         if (!hasCalculated_) {
             throw std::runtime_error("AADCPricingWorkerT::getPrices: calculate() must be called first");
         }
-        if (cachedTradePrices_.empty() && tradeRegistry_.totalCount() > 0) {
+        if (!anyTradePrice_ && tradeRegistry_.totalCount() > 0) {
             throw std::runtime_error("AADCPricingWorkerT::getPrices: trade-level results not available (tradeLevel=false?)");
         }
 
@@ -779,8 +1134,9 @@ public:
         std::vector<double> result;
         result.reserve(allIds.size());
         for (const auto& tradeId : allIds) {
-            auto it = cachedTradePrices_.find(tradeId);
-            result.push_back(it != cachedTradePrices_.end() ? it->second : 0.0);
+            const size_t slot = tradeSlotOf(tradeId);
+            result.push_back(slot < tradePriceFlat_.size() && tradeHasPrice_[slot]
+                                 ? tradePriceFlat_[slot] : 0.0);
         }
         return result;
     }
@@ -794,11 +1150,11 @@ public:
         std::vector<double> result;
         result.reserve(tradeIds.size());
         for (const auto& tradeId : tradeIds) {
-            auto it = cachedTradePrices_.find(tradeId);
-            if (it == cachedTradePrices_.end()) {
+            const size_t slot = tradeSlotOf(tradeId);
+            if (slot >= tradePriceFlat_.size() || !tradeHasPrice_[slot]) {
                 throw std::runtime_error("AADCPricingWorkerT::getPrices: unknown trade ID " + std::to_string(tradeId.value));
             }
-            result.push_back(it->second);
+            result.push_back(tradePriceFlat_[slot]);
         }
         return result;
     }
@@ -809,11 +1165,11 @@ public:
             throw std::runtime_error("AADCPricingWorkerT::getPrice: calculate() must be called first");
         }
 
-        auto it = cachedTradePrices_.find(tradeId);
-        if (it == cachedTradePrices_.end()) {
+        const size_t slot = tradeSlotOf(tradeId);
+        if (slot >= tradePriceFlat_.size() || !tradeHasPrice_[slot]) {
             throw std::runtime_error("AADCPricingWorkerT::getPrice: unknown trade ID");
         }
-        return it->second;
+        return tradePriceFlat_[slot];
     }
 
     //! Get aggregated price for a scope (uses cached scope prices from calculate)
@@ -1100,10 +1456,10 @@ public:
      * Returns values in the same order as getSensitivityIdsForTrade(tradeId).
      */
     std::vector<double> getTradeSensitivityValues(TradeId tradeId) const {
-        if (tradesWithRisk_.empty()) {
+        if (!anyTradeRisk_) {
             throw std::runtime_error("AADCPricingWorkerT::getTradeSensitivityValues: calculate() with tradeLevelRisk=true must be called first");
         }
-        if (tradesWithRisk_.count(tradeId) == 0) {
+        if (!tradeHasRisk(tradeId)) {
             if (tradeRegistry_.hasTrade(tradeId)) {
                 throw std::runtime_error("AADCPricingWorkerT::getTradeSensitivityValues: trade not included in last calculate()");
             }
@@ -1114,14 +1470,16 @@ public:
         std::vector<double> result;
         result.reserve(ids.size());
 
-        auto cacheIt = cachedTradeSensitivities_.find(tradeId);
+        const size_t slot = tradeSlotOf(tradeId);
+        const double* row = (slot < tradeHasRisk_.size() && sensStride_)
+                                ? tradeSensFlat_.data() + slot * sensStride_ : nullptr;
         for (SensitivityId sensiId : ids) {
             double val = 0.0;
-            if (cacheIt != cachedTradeSensitivities_.end()) {
-                auto valIt = cacheIt->second.find(sensiId);
-                if (valIt != cacheIt->second.end()) {
-                    val = valIt->second;
-                }
+            if (row) {
+                auto it = sensitivitySlotOfId_.find(sensiId);
+                if (it != sensitivitySlotOfId_.end() &&
+                    static_cast<size_t>(it->second) < sensStride_)
+                    val = row[it->second];
             }
             result.push_back(val);
         }
@@ -1141,10 +1499,10 @@ public:
 
     //! Get trade-level bucket values as a vector
     std::vector<double> getTradeBucketValues(TradeId tradeId) const {
-        if (tradesWithRisk_.empty()) {
+        if (!anyTradeRisk_) {
             throw std::runtime_error("AADCPricingWorkerT::getTradeBucketValues: calculate() with tradeLevelRisk=true must be called first");
         }
-        if (tradesWithRisk_.count(tradeId) == 0) {
+        if (!tradeHasRisk(tradeId)) {
             if (tradeRegistry_.hasTrade(tradeId)) {
                 throw std::runtime_error("AADCPricingWorkerT::getTradeBucketValues: trade not included in last calculate()");
             }
@@ -1191,13 +1549,15 @@ public:
         if (!resultStorage_) return;
         if (!hasCalculated_) return;
 
-        // Determine target scopes
-        std::vector<ScopeId> targetScopes;
-        if (options.scopeIds.empty()) {
-            targetScopes = scopeRegistry_.getAllScopeIds();
-        } else {
-            targetScopes = options.scopeIds;
-        }
+        // Same resolution calculate() used, DE-DUPLICATED. This built its own
+        // undeduplicated copy: a repeated scope id pushed the cashflow
+        // aggregates twice per tick (measured aggregatePushCount 2 where 1 was
+        // expected), which breaks the pack-not-tick contract
+        // CashflowTest.SchemaPushedOncePerPackNotPerTick pins and is a
+        // duplicated write per duplicate per tick against Hazelcast. The scope
+        // NPV and sensitivity stores are idempotent assignments and survived it,
+        // which is why only the counted one showed.
+        const std::vector<ScopeId> targetScopes = resolveTargetScopes(options);
 
         resultStorage_->beginStore(options.calculationId);
 
@@ -1257,8 +1617,9 @@ public:
                     std::vector<double> npvs;
                     npvs.reserve(packTradeIds.size());
                     for (TradeId tid : packTradeIds) {
-                        auto it = cachedTradePrices_.find(tid);
-                        npvs.push_back(it != cachedTradePrices_.end() ? it->second : 0.0);
+                        const size_t slot = tradeSlotOf(tid);
+                        npvs.push_back(slot < tradePriceFlat_.size() && tradeHasPrice_[slot]
+                                           ? tradePriceFlat_[slot] : 0.0);
                     }
                     resultStorage_->storeTradeNpvs(packId, packTradeIds, npvs);
                 }
@@ -1282,7 +1643,7 @@ public:
 
                         for (size_t row = 0; row < packTradeIds.size(); ++row) {
                             TradeId tid = packTradeIds[row];
-                            if (tradesWithRisk_.count(tid) == 0) continue;
+                            if (!tradeHasRisk(tid)) continue;
 
                             auto tradeBucketIds = getTradeBucketIds(tid);
                             auto tradeBucketValues = getTradeBucketValues(tid);
@@ -1320,7 +1681,7 @@ public:
 
                             for (size_t row = 0; row < packTradeIds.size(); ++row) {
                                 TradeId tid = packTradeIds[row];
-                                if (tradesWithRisk_.count(tid) == 0) continue;
+                                if (!tradeHasRisk(tid)) continue;
 
                                 auto tradeSensiIds = getSensitivityIdsForTrade(tid);
                                 auto tradeSensiValues = getTradeSensitivityValues(tid);
@@ -1443,6 +1804,268 @@ protected:
     // Helper Methods
     // ─────────────────────────────────────────────────────────────────
 
+    //! Run body(0..nItems-1) over the configured thread count, one KERNEL
+    //! work item per call.
+    /*! Dynamically scheduled through one atomic counter rather than split into
+        contiguous blocks up front. Kernels are not equal-cost -- a pack with a
+        Bermudan on it walks a far longer tape than a pack of FX forwards -- and
+        a static split leaves the thread that drew the fat kernels running alone
+        at the end. Which thread draws which item does NOT affect the numbers:
+        every result slot is written by exactly one item, and the one shared
+        accumulator (scope sensitivities) is folded afterwards in a fixed order.
+
+        The calling thread runs as worker 0 instead of blocking on join, so
+        threads=1 spawns nothing at all and costs one branch over the old loop.
+
+        Exceptions are captured per thread and rethrown after the join --
+        letting one escape a std::thread would call std::terminate, and
+        getTradeInfo() does throw. */
+    //! Threads that would actually be started for nItems work items.
+    size_t effectiveThreadCount(size_t nItems) const {
+        const size_t n = configuredThreadCount();
+        return n > nItems ? nItems : n;
+    }
+
+    //! The configured width, resolved but not capped by the item count.
+    /*! NOT used to size the pool -- see ensureThreadPool for why that was tried
+        and reverted. Kept because effectiveThreadCount is defined in terms of
+        it. */
+    size_t configuredThreadCount() const {
+        size_t n = riskThreadCount_;
+        if (n == 0) n = std::thread::hardware_concurrency();
+        if (n == 0) n = 1;
+        return n;
+    }
+
+    //! Seed vector for one (kernel, scope) reverse: this kernel's trades that
+    //! belong to `scopeId` carry their weight, everything else is zero.
+    /*! Only THIS kernel's trades are consulted, not every trade in the book --
+        see kernelToTrades_ for what scanning the whole registry used to cost.
+        Zeroes the buffer first so callers can reuse one allocation across the
+        scopes of a kernel. */
+    void buildScopeSeeds(size_t kernelIndex, ScopeId scopeId, std::vector<double>& seeds) const {
+        std::fill(seeds.begin(), seeds.end(), 0.0);
+        if (kernelIndex >= kernelToTrades_.size()) return;
+        for (TradeId tid : kernelToTrades_[kernelIndex]) {
+            const auto& info = tradeRegistry_.getTradeInfo(tid);
+            for (ScopeId sid : info.scopeIds) {
+                if (sid == scopeId) {
+                    seeds[info.outputIndex] = info.weight;
+                    break;
+                }
+            }
+        }
+    }
+
+    //! Which scopes a request targets: all of them, or the caller's list.
+    /*! DE-DUPLICATED, keeping first-appearance order. A repeated scope id was
+        accumulated twice: scope SENSITIVITIES doubled (measured 60,023 ->
+        120,046 for scopeIds={S,S}) while getPriceByScope was unaffected,
+        because the price is an assignment and the sensitivities are a +=. So
+        the two disagreed for the same tick.
+
+        It also broke the bitwise-vs-serial guarantee: srWork gets one run of
+        entries per occurrence, and the threaded merge folds each run separately
+        while the serial path builds one long chain -- different association,
+        different last bits. Only NON-ADJACENT duplicates diverged, which is
+        exactly the case a caller is most likely to produce by concatenating two
+        scope lists.
+
+        Shared by calculate() and storeResults() because they had drifted:
+        deduplicating one of them left the other pushing cashflow aggregates
+        once per duplicate. Nothing downstream assumes positional
+        correspondence with options.scopeIds, and mergeScopeRiskStage's single
+        moving cursor actually REQUIRES the uniqueness this gives it. */
+    std::vector<ScopeId> resolveTargetScopes(const CalculateOptions& options) const {
+        if (options.scopeIds.empty()) return scopeRegistry_.getAllScopeIds();
+
+        std::vector<ScopeId> targetScopes;
+        targetScopes.reserve(options.scopeIds.size());
+        std::unordered_set<ScopeId> seenScope;
+        for (ScopeId sid : options.scopeIds)
+            if (seenScope.insert(sid).second) targetScopes.push_back(sid);
+        return targetScopes;
+    }
+
+    template<typename F>
+    void parallelOverKernels(size_t nItems, F&& body) {
+        const size_t nThreads = effectiveThreadCount(nItems);
+
+        if (nThreads <= 1) {
+            // NOT a bare loop. A bare loop propagates the first throw and skips
+            // every later item, so the kernels after a bad one are silently not
+            // priced and a caller sees one failure where there were several --
+            // and width 1 is the DEFAULT, so that was the shipped behaviour.
+            // runSerial runs every item and reports through the same code the
+            // pool does, which is what makes "results independent of thread
+            // count" true of the error channel too.
+            KernelThreadPool::runSerial(nItems, body);
+            return;
+        }
+
+        // PERSISTENT workers. These used to be spawned and joined here, once
+        // per phase and so three times per calculate(). At ~2.7us of work per
+        // kernel that spawn tax dominated: 16 threads made the forward pass
+        // 0.63x of serial. The pool is built once and parked between phases;
+        // the scheduling contract (dynamic, one atomic counter, caller runs as
+        // worker 0) is unchanged, so the numbers are unchanged.
+        ensureThreadPool(nThreads);
+        threadPool_->run(nItems, body);
+    }
+
+    //! Build (or rebuild) the pool for this phase's width.
+    /*! Sized on effectiveThreadCount(nItems), i.e. CAPPED BY THE ITEM COUNT.
+        Sizing it on the uncapped configured width instead was tried, to stop a
+        phase with fewer kernels than threads rebuilding the pool. MEASURED, it
+        is a pessimisation -- a wide pool waking for a small phase costs far
+        more than the rebuild it avoids, because every worker still takes the
+        mutex to decrement `remaining_`, every phase, forever:
+
+            width | us/phase, 2 items | us/phase, 16 items
+                1 |               4.6 |               14.1
+                2 |               9.2 |               12.2
+                8 |              36.5 |               26.1
+               32 |             131.9 |               86.5
+
+        A 2-item phase on a width-8 pool costs 8x the serial path. And the
+        rebuild it was meant to avoid does not fire on the shape that matters:
+        with kernels >> threads every phase is capped at the configured width
+        anyway, so the two sizings are identical there. They differ only for
+        tiny books -- where this one is faster.
+
+        Build into a local first: reset()-then-construct would leave
+        threadPool_ null if the ctor throws (std::thread can throw
+        system_error under resource exhaustion), destroying a working pool to
+        service a request that failed. */
+    void ensureThreadPool(size_t width) {
+        if (threadPool_ && threadPool_->size() == width) return;
+        auto fresh = std::make_unique<KernelThreadPool>(width);
+        threadPool_ = std::move(fresh);
+    }
+
+    //! Dense 0..N-1 numbering of the registered sensitivities.
+    /*! Rebuilt only when the registry grew -- getAllSensitivityIds() sorts, and
+        paying O(n log n) on every tick for a table that only changes at
+        addTrades() time would be a new per-tick cost in the name of removing
+        one. */
+    void buildSensitivitySlots() {
+        if (sensitivitySlotToId_.size() == sensitivityRegistry_.sensitivityCount()) return;
+        sensitivitySlotToId_ = sensitivityRegistry_.getAllSensitivityIds();
+        sensitivitySlotOfId_.clear();
+        sensitivitySlotOfId_.reserve(sensitivitySlotToId_.size() * 2);
+        for (size_t s = 0; s < sensitivitySlotToId_.size(); ++s) {
+            sensitivitySlotOfId_.emplace(sensitivitySlotToId_[s], static_cast<int32_t>(s));
+        }
+    }
+
+    //! kernel market-input index -> sensitivity slot, or -1 for "not registered".
+    /*! Resolving the name once per kernel instead of once per reverse is what
+        makes the per-trade loop cheap; it is also what lets the scope merge run
+        on an array index instead of a hash probe. buildSensitivitySlots() must
+        have run first. */
+    //! Size the dense per-trade tables to the current book, and zero them.
+    /*! memset over contiguous memory, in place of destroying and rebuilding a
+        million hash maps. Grows only when trades were added since last tick. */
+    void resetTradeTables(bool wantPrices, bool wantRisk) {
+        const size_t n = tradeRegistry_.totalCount();
+
+        // VALIDITY FLAGS ARE CLEARED UNCONDITIONALLY. Every read of a value
+        // table is gated on its flag, so clearing the flags is what makes last
+        // tick's numbers unreachable. Skipping this when a report was not
+        // requested is exactly the bug it looks like: calculate(tradeLevel) ->
+        // move the market -> calculate(!tradeLevel) -> getPrice() would hand
+        // back the PRE-MOVE price, silently, where it used to throw. The old
+        // map-based code got this right by clear()ing unconditionally.
+        // These are one byte per trade; the expensive arrays below are not.
+        tradeHasPrice_.assign(n, 0);
+        tradeHasRisk_.assign(n, 0);
+        anyTradePrice_ = false;
+        anyTradeRisk_ = false;
+
+        // Value arrays are sized only when the report is actually asked for --
+        // tradeSensFlat_ is n * stride, which is ~744 MB at 1M trades and 93
+        // sensitivities, and there is no reason to touch it for a price-only
+        // tick. Nothing can read them while their flags are clear.
+        if (wantPrices) tradePriceFlat_.assign(n, 0.0);
+        if (wantRisk) {
+            sensStride_ = sensitivitySlotToId_.size();
+            tradeSensFlat_.assign(n * sensStride_, 0.0);
+        }
+    }
+
+    //! Dense slot of a trade, or npos when unknown.
+    size_t tradeSlotOf(TradeId id) const {
+        if (!tradeRegistry_.hasTrade(id)) return static_cast<size_t>(-1);
+        return tradeRegistry_.getTradeInfo(id).denseSlot;
+    }
+
+    bool tradeHasRisk(TradeId id) const {
+        const size_t s = tradeSlotOf(id);
+        return s < tradeHasRisk_.size() && tradeHasRisk_[s] != 0;
+    }
+
+    std::vector<int32_t> kernelInputSlots(const KernelT& kernel) const {
+        std::vector<int32_t> slots(kernel.market_inputs.size(), -1);
+        for (size_t i = 0; i < kernel.market_inputs.size(); ++i) {
+            SensitivityId sensiId = sensitivityRegistry_.getSensitivityId(kernel.market_inputs[i].first);
+            if (sensiId == SensitivityId()) continue;
+            auto it = sensitivitySlotOfId_.find(sensiId);
+            if (it != sensitivitySlotOfId_.end()) slots[i] = it->second;
+        }
+        return slots;
+    }
+
+    //! Fold the staged per-(kernel, scope) sensitivities into the scope totals.
+    /*! THE POINT OF THIS FUNCTION IS THE ORDER, not the arithmetic. `work` was
+        built scope-outer / ascending-kernel-inner -- precisely the traversal
+        the single-threaded loop used -- and never reordered, so walking it
+        front to back replays that traversal exactly: each scope total is the
+        same sequence of float additions in the same sequence, and the answer
+        does not move when the thread count does. Summing per-thread partials
+        instead would be both faster and wrong: float addition is not
+        associative, so the last bits of a scope delta would depend on how the
+        scheduler happened to split the kernels on that particular tick.
+
+        The running sums live in a dense array keyed by sensitivity slot rather
+        than in the unordered_map directly, because this pass is serial and a
+        hash probe per nonzero would put the whole single-threaded accumulation
+        cost back on the critical path. Only slots that actually received a
+        nonzero are written out, which preserves the old loop's `if (sens ==
+        0.0) continue` key set exactly. */
+    void mergeScopeRiskStage(
+        const std::vector<ScopeId>& targetScopes,
+        const std::vector<std::pair<size_t, ScopeId>>& work,
+        const std::vector<std::vector<std::pair<uint32_t, double>>>& stage) {
+
+        if (work.empty()) return;
+
+        std::vector<double> dense(sensitivitySlotToId_.size(), 0.0);
+        std::vector<char> seen(sensitivitySlotToId_.size(), 0);
+        std::vector<uint32_t> touched;
+
+        size_t e = 0;
+        for (ScopeId scopeId : targetScopes) {
+            touched.clear();
+            // One scope's entries are contiguous because that is how they were
+            // appended; no search and no per-kernel index is needed.
+            for (; e < work.size() && work[e].second == scopeId; ++e) {
+                for (const auto& entry : stage[e]) {
+                    const uint32_t slot = entry.first;
+                    if (!seen[slot]) { seen[slot] = 1; touched.push_back(slot); }
+                    dense[slot] += entry.second;
+                }
+            }
+            if (touched.empty()) continue;
+
+            auto& scopeSensitivities = cachedScopeSensitivities_[scopeId];
+            for (uint32_t slot : touched) {
+                scopeSensitivities[sensitivitySlotToId_[slot]] += dense[slot];
+                dense[slot] = 0.0;
+                seen[slot] = 0;
+            }
+        }
+    }
+
     //! Register the cashflow rows a kernel captured, then precompute the
     //! (scope, flowType, currency) grouping the ScopeOnly fast path uses.
     /*! Everything string-valued happens HERE, once. The tick loop then walks
@@ -1488,7 +2111,10 @@ protected:
         auto& keys = flowGroupKey_[kernelIndex];
         auto& rows = flowGroupRow_[kernelIndex];
         auto& fidx = flowGroupFlowIdx_[kernelIndex];
-        keys.clear(); rows.clear();
+        // fidx too. Harmless while each index is registered once, but it
+        // becomes live the moment a retry reuses kernelIndex: fidx then holds
+        // stale entries indexing past the end of kernelFlowIds_[k].
+        keys.clear(); rows.clear(); fidx.clear();
         for (size_t i = 0; i < flowIds.size(); ++i) {
             const FlowMeta& m = cashflowRegistry_.getFlowMeta(flowIds[i]);
             const auto& info = tradeRegistry_.getTradeInfo(m.tradeId);
@@ -1549,13 +2175,16 @@ protected:
                 ccyIdx.push_back(m.currencyIdx);
             }
             const auto caps = kernel->cashflowCapabilities();
-            resultStorage_->registerCashflowSchema(
-                static_cast<int64_t>(kernelIndex), flowIds, tids, legs, cfNos, payDates,
-                ftIdx, ccyIdx, cashflowRegistry_.flowTypes(), cashflowRegistry_.currencies(),
-                caps.backendId, caps.backendVersion);
+            deferredStorage_.emplace_back(
+                [this, kernelIndex, flowIds, tids, legs, cfNos, payDates, ftIdx, ccyIdx, caps]() {
+                    resultStorage_->registerCashflowSchema(
+                        static_cast<int64_t>(kernelIndex), flowIds, tids, legs, cfNos, payDates,
+                        ftIdx, ccyIdx, cashflowRegistry_.flowTypes(), cashflowRegistry_.currencies(),
+                        caps.backendId, caps.backendVersion);
+                });
         }
 
-        std::cout << "AADCPricingWorkerT: Registered " << flowIds.size()
+        if (verbose_) std::cout << "AADCPricingWorkerT: Registered " << flowIds.size()
                   << " cashflow rows from kernel " << kernelIndex
                   << " into " << cashflowGroupDef_.size() << " groups" << std::endl;
     }
@@ -1643,6 +2272,51 @@ protected:
     }
 
     //! Register trades from a kernel with frozen scope assignments
+    //! Record one kernel from an already-parsed portfolio and register its
+    //! trades. The single place a kernel is appended to kernels_, so the
+    //! immediate and batched paths cannot drift apart.
+    std::vector<TradeId> recordAndRegister(PortfolioParserT& parser,
+                                           const std::vector<ScopeId>& scopeIds,
+                                           bool sealed = false) {
+        auto kernel = kernelRecorder_.record(parser);
+        if (!kernel) {
+            throw std::runtime_error("AADCPricingWorkerT::addTrades: Failed to record kernel");
+        }
+        // SEALED = this batch is full, so the kernel will never grow and is
+        // worth compiling. A partial flush is left interpreted.
+        CompileStats cs{};
+        if (sealed && compileSealed_) cs = kernel->compileKernel(compileBackend_);
+        // COMMIT kernels_ LAST. registerTradesFromKernel does not merely
+        // register: it also consolidates market inputs, which THROWS in strict
+        // mode. Pushing the kernel first left three ways to be wrong:
+        //   * an orphan kernel that calculate() then forwards over every tick,
+        //     with a half-filled input mapping -- measured, a trade priced at
+        //     211,622 against a correct 89,396;
+        //   * one more orphan appended per retry, and calculate() retries the
+        //     flush every tick;
+        //   * kernelInputToConsolidated_ never grown for that index, so the
+        //     threaded forward lambda indexed it out of range and segfaulted
+        //     on a pool worker.
+        // Register against the index the kernel WILL have, then publish it only
+        // if that returned. This ordering ALONE is not atomicity -- see the
+        // pre-validation block at the top of registerTradesFromKernel, which is
+        // what actually makes a failure leave no trace. The two go together:
+        // without the ordering the kernel is an orphan, without the validation
+        // its index is claimed by ghosts.
+        const size_t kernelIndex = kernels_.size();
+        auto ids = registerTradesFromKernel(kernel, kernelIndex, {}, scopeIds);
+        kernels_.push_back(kernel);
+        runDeferredStorage();          // only now that the kernel really exists
+        // Counted only once the kernel is committed. Bumped before
+        // registration, a rejected kernel inflated them permanently.
+        if (cs.compiled) {
+            ++compiledKernels_;
+            compiledFwdSegs_ += cs.forward_kernels;
+            compiledRevSegs_ += cs.reverse_kernels;
+        }
+        return ids;
+    }
+
     std::vector<TradeId> registerTradesFromKernel(
         const KernelPtr& kernel,
         size_t kernelIndex,
@@ -1654,6 +2328,88 @@ protected:
             throw std::runtime_error("AADCPricingWorkerT: userProvidedIds size mismatch");
         }
 
+        // ── EVERYTHING THAT CAN THROW HAPPENS HERE, BEFORE ANY MUTATION ──
+        //
+        // Reordering kernels_.push_back to the end of the caller was not
+        // enough, and made one failure mode worse. This function mutates
+        // tradeRegistry_, scopeRegistry_, kernelToTrades_ and resultStorage_
+        // BEFORE it calls consolidateMarketInputsFromKernel, which throws in
+        // strict mode. So a throw used to leave trades registered against a
+        // kernel index that no kernel ever claimed -- and because the push
+        // never happened, the NEXT kernel took that index. The ghosts then
+        // aliased its outputs: measured, getPriceByScope returned exactly 2x a
+        // single trade's PV, and ghosts carrying outputIndex 1 and 2 into a
+        // 1-element results vector are a heap-buffer-overflow READ on the
+        // default pricing path (caught under ASAN at the
+        // tradePriceFlat_[denseSlot] = ...[info.outputIndex] line).
+        //
+        // A second consequence: the ghosts hold the string ids, so the
+        // documented recovery -- fix the cause, retry -- hit the
+        // "already registered, skipping" branch and returned ZERO ids, leaving
+        // those trades priced but their sensitivities permanently unreachable.
+        //
+        // Validating up front is exact rather than best-effort because
+        // canConsolidate() reads the same members the strict-mode checks do.
+        //
+        // BOTH registries, not just the market-input one. They carry SEPARATE
+        // allowUnregistered_ gates, and an earlier version of this pre-check
+        // consulted only MarketInputRegistry -- which left
+        // SensitivityRegistry::consolidateFromMarketInput's throw live at the
+        // far end of consolidateMarketInputsFromKernel, i.e. well past the
+        // point of no return, and reproduced the ghost trades verbatim
+        // (measured: a scope NPV of exactly 2x a single trade's PV, and a
+        // heap-buffer-overflow READ under ASAN on the default pricing path).
+        // Needs no ResultStorage to reach -- only sensitivity strict mode.
+        for (const auto& mi : kernel->market_inputs) {
+            if (!marketInputRegistry_.canConsolidate(mi.first)) {
+                throw std::runtime_error(
+                    "AADCPricingWorkerT: unregistered market input '" + mi.first +
+                    "' in kernel " + std::to_string(kernelIndex) +
+                    ". Either register it before addTrades(), or call "
+                    "setAllowUnregistered(true) to auto-allocate. "
+                    "No trades from this kernel were registered.");
+            }
+            if (!sensitivityRegistry_.canConsolidate(mi.first)) {
+                throw std::runtime_error(
+                    "AADCPricingWorkerT: unregistered sensitivity '" + mi.first +
+                    "' in kernel " + std::to_string(kernelIndex) +
+                    ". Either register it before addTrades(), or call "
+                    "setAllowUnregisteredSensitivities(true) to auto-allocate. "
+                    "No trades from this kernel were registered.");
+            }
+        }
+        if (useUserIds) {
+            // registerTradeWithId throws on a collision. The public entry point
+            // checks the ids against the registry, but not against EACH OTHER,
+            // so a payload carrying the same id twice would throw halfway
+            // through the loop below -- past the point of no return.
+            std::unordered_set<uint64_t> seenId;
+            for (TradeId id : userProvidedIds) {
+                if (!seenId.insert(id.value).second) {
+                    throw std::runtime_error(
+                        "AADCPricingWorkerT: duplicate trade ID " +
+                        std::to_string(id.value) + " in userProvidedIds");
+                }
+            }
+        }
+
+        // DE-DUPLICATE the registration-side scope list too. resolveTargetScopes
+        // deduplicates what calculate() is ASKED for; this deduplicates what a
+        // trade is FILED under, and they are different lists. Registering with
+        // {S, S} filed the trade into S twice, so getPriceByScope and the
+        // cashflow aggregates double while scope SENSITIVITIES do not
+        // (buildScopeSeeds assigns, the price accumulates) -- the mirror image
+        // of the calculate()-side bug, disagreeing on the same tick.
+        // Measured: 89,396.46 -> 178,792.92 for scopeIds={S,S}.
+        std::vector<ScopeId> uniqueScopes;
+        uniqueScopes.reserve(scopeIds.size());
+        {
+            std::unordered_set<ScopeId> seenScope;
+            for (ScopeId sid : scopeIds)
+                if (seenScope.insert(sid).second) uniqueScopes.push_back(sid);
+        }
+        const std::vector<ScopeId>& scopeIdsU = uniqueScopes;
+
         std::vector<TradeId> result;
         result.reserve(kernel->trade_outputs.size());
 
@@ -1662,20 +2418,20 @@ protected:
 
             // Check if trade string ID already exists
             if (tradeRegistry_.hasTrade(stringId)) {
-                std::cout << "AADCPricingWorkerT: Trade '" << stringId << "' already registered, skipping" << std::endl;
+                if (verbose_) std::cout << "AADCPricingWorkerT: Trade '" << stringId << "' already registered, skipping" << std::endl;
                 continue;
             }
 
             TradeId tradeId;
             if (useUserIds) {
                 tradeId = userProvidedIds[i];
-                tradeRegistry_.registerTradeWithId(tradeId, stringId, kernelIndex, i, scopeIds);
+                tradeRegistry_.registerTradeWithId(tradeId, stringId, kernelIndex, i, scopeIdsU);
             } else {
-                tradeId = tradeRegistry_.registerTrade(stringId, kernelIndex, i, scopeIds);
+                tradeId = tradeRegistry_.registerTrade(stringId, kernelIndex, i, scopeIdsU);
             }
 
             // Add trade to each scope
-            scopeRegistry_.addTradeToScopes(scopeIds, tradeId);
+            scopeRegistry_.addTradeToScopes(scopeIdsU, tradeId);
 
             if (kernelToTrades_.size() <= kernelIndex)
                 kernelToTrades_.resize(kernelIndex + 1);
@@ -1684,12 +2440,14 @@ protected:
             result.push_back(tradeId);
         }
 
-        std::cout << "AADCPricingWorkerT: Registered " << result.size() << " trades from kernel " << kernelIndex
+        if (verbose_) std::cout << "AADCPricingWorkerT: Registered " << result.size() << " trades from kernel " << kernelIndex
                   << " with " << scopeIds.size() << " scopes" << std::endl;
 
-        // Notify result storage of the trade pack mapping
         if (resultStorage_) {
-            resultStorage_->registerTradePack(static_cast<int64_t>(kernelIndex), result);
+            deferredStorage_.emplace_back(
+                [this, kernelIndex, result]() {
+                    resultStorage_->registerTradePack(static_cast<int64_t>(kernelIndex), result);
+                });
         }
 
         // Consolidate market inputs from this kernel
@@ -1699,7 +2457,7 @@ protected:
         registerCashflowsFromKernel(kernel, kernelIndex);
 
         // Build scope → kernel, scope → sensitivity, and trade → sensitivity mappings
-        for (ScopeId scopeId : scopeIds) {
+        for (ScopeId scopeId : scopeIdsU) {
             scopeToKernels_[scopeId].insert(kernelIndex);
 
             for (size_t i = 0; i < kernel->market_inputs.size(); ++i) {
@@ -1755,7 +2513,7 @@ protected:
             sensitivityRegistry_.consolidateFromMarketInput(name, marketInputId);
         }
 
-        std::cout << "AADCPricingWorkerT: Consolidated " << kernel->market_inputs.size()
+        if (verbose_) std::cout << "AADCPricingWorkerT: Consolidated " << kernel->market_inputs.size()
                   << " inputs from kernel " << kernelIndex
                   << ", total inputs now: " << marketInputRegistry_.getCount()
                   << ", sensitivities: " << sensitivityRegistry_.sensitivityCount() << std::endl;
@@ -1764,6 +2522,23 @@ protected:
     // ─────────────────────────────────────────────────────────────────
     // State
     // ─────────────────────────────────────────────────────────────────
+    //! Storage notifications held until the kernel is actually published.
+    /*! registerTradePack/registerCashflowSchema are VIRTUAL calls into a user
+        backend -- HazelcastResultStorage ends in a blocking map_->set().get(),
+        which throws whenever the cluster is unreachable. Called from inside
+        registration they threw past the point of no return and left ghost
+        trades; a retry then hit "already registered, skipping", returned zero
+        ids, and (for the schema push) re-registered every cashflow row a second
+        time. Queued here and drained after kernels_.push_back, so a storage
+        outage is a storage outage rather than corruption of the worker. */
+    std::vector<std::function<void()>> deferredStorage_;
+
+    void runDeferredStorage() {
+        auto pending = std::move(deferredStorage_);
+        deferredStorage_.clear();
+        for (auto& fn : pending) fn();
+    }
+
     std::shared_ptr<ConfigT> config_;
     KernelRecorderT kernelRecorder_;
     std::shared_ptr<ResultStorage> resultStorage_;
@@ -1833,6 +2608,33 @@ protected:
     //! Trade → set of sensitivity IDs relevant to it (from kernel's market inputs)
     std::unordered_map<TradeId, std::set<SensitivityId>> tradeToSensitivityIds_;
 
+    //! Threads the reverse passes in calculate() may use. 1 = the old serial
+    //! loop, and the default (see setRiskThreadCount for why it must stay 1).
+    size_t riskThreadCount_ = 1;
+
+    //! Incremental-recording batch. 1 = record every add_trades call on its
+    //! own (the default; see setTradeBatchSize). The pending parser holds
+    //! trades accepted but not yet recorded, and pendingScopeIds_ is the scope
+    //! list they will all be filed under -- one kernel, one scope list.
+    //! Persistent workers for the per-kernel phases; see KernelThreadPool.
+    //! Built on first threaded phase, rebuilt only if the width changes.
+    std::unique_ptr<KernelThreadPool> threadPool_;
+
+    bool verbose_ = false;
+    //! Seal-and-compile a kernel when its batch is full. See
+    //! setCompileSealedKernels for why partial batches stay interpreted.
+    bool compileSealed_ = false;
+    int compileBackend_ = -1;   // negative = host-native scalar JIT, chosen by the kernel
+    size_t compiledKernels_ = 0;
+    uint64_t compiledFwdSegs_ = 0, compiledRevSegs_ = 0;
+    size_t tradeBatchSize_ = 1;
+    std::unique_ptr<PortfolioParserT> pendingParser_;
+    std::vector<ScopeId> pendingScopeIds_;
+
+    //! Dense sensitivity numbering used by the risk loops. Slot -> id and back.
+    std::vector<SensitivityId> sensitivitySlotToId_;
+    std::unordered_map<SensitivityId, int32_t> sensitivitySlotOfId_;
+
     // ─────────────────────────────────────────────────────────────────
     // Cached Calculation Results
     // ─────────────────────────────────────────────────────────────────
@@ -1841,12 +2643,36 @@ protected:
     int64_t lastPricingEndMs_ = 0;
     std::unordered_set<ScopeId> scopesWithPrices_;
     std::unordered_set<ScopeId> scopesWithRisk_;
-    std::unordered_map<TradeId, double> cachedTradePrices_;
+    //! Per-trade results, DENSE, indexed by TradeInfo::denseSlot.
+    /*! These were unordered_map<TradeId,double> and
+        unordered_map<TradeId, unordered_map<SensitivityId,double>>. At 1M
+        trades that second one is a MILLION inner hash maps, and calculate()
+        clear()s it every tick -- so every tick destroyed ~1M maps and ~24M
+        nodes and built them again. Profiled at 1M trades / 32 threads:
+
+          clear()            202 ms   SERIAL
+          per-trade prepass  170 ms   SERIAL   (node creation + set inserts)
+          map accumulation   776 ms   thread-sum, vs 1084 ms for the REVERSES
+
+        45% of the tick was unparallelisable map churn, the accumulation cost
+        nearly as much as the AAD it was storing, and both grew with thread
+        count (365 -> 776 ms from 1 -> 32 threads) because every thread was
+        allocating hash nodes from the same global allocator.
+
+        Both axes were already dense -- TradeInfo::denseSlot and the
+        sensitivity slot table -- so the hashing bought nothing. Flat vectors
+        make clear() a memset, delete the prepass entirely, and give each trade
+        a disjoint slice, so the parallel region allocates nothing at all. */
+    std::vector<double> tradePriceFlat_;          //!< [denseSlot]
+    std::vector<double> tradeSensFlat_;           //!< [denseSlot * sensStride_ + slot]
+    std::vector<char>   tradeHasPrice_;           //!< [denseSlot]
+    std::vector<char>   tradeHasRisk_;            //!< [denseSlot], replaces tradesWithRisk_
+    size_t sensStride_ = 0;                       //!< sensitivity slots per trade
+    bool anyTradeRisk_ = false;                   //!< replaces tradesWithRisk_.empty()
+    bool anyTradePrice_ = false;
     std::unordered_map<ScopeId, double> cachedScopePrices_;
     std::unordered_map<ScopeId, std::unordered_map<SensitivityId, double>> cachedScopeSensitivities_;
 
-    std::unordered_set<TradeId> tradesWithRisk_;
-    std::unordered_map<TradeId, std::unordered_map<SensitivityId, double>> cachedTradeSensitivities_;
 };
 
 } // namespace aadc_liverisk

@@ -363,6 +363,36 @@ PYBIND11_MODULE(aadc_valuation_worker, m) {
         // Calculate
         .def("calculate", &Worker::calculate,
              py::arg("options") = CalculateOptions{})
+        // Threads for the reverse passes. 1 (serial) unless set; 0 = hardware.
+        .def("set_risk_thread_count", &Worker::setRiskThreadCount, py::arg("n"))
+        .def("get_risk_thread_count", &Worker::riskThreadCount)
+
+        // Incremental recording: trades per kernel. 1 (record every call) unless
+        // set. Above 1, add_trades returns ids only on the call that closes a
+        // batch; calculate() flushes, so no trade is ever priced-around.
+        // Seal-and-compile: a FULL batch gets compiled kernels installed; a
+        // partial tail stays interpreted.
+        .def("set_compile_sealed_kernels", &Worker::setCompileSealedKernels, py::arg("enable"))
+        .def("compile_sealed_kernels", &Worker::compileSealedKernels)
+        .def("set_compile_backend", &Worker::setCompileBackend, py::arg("backend"))
+        .def("compile_backend", &Worker::compileBackend)
+        .def("compiled_kernel_count", &Worker::compiledKernelCount)
+        .def("compiled_forward_segments", &Worker::compiledForwardSegments)
+        .def("compiled_reverse_segments", &Worker::compiledReverseSegments)
+        .def("set_verbose", &Worker::setVerbose, py::arg("enable"))
+
+        .def("set_trade_batch_size", &Worker::setTradeBatchSize, py::arg("n"))
+        .def("get_trade_batch_size", &Worker::tradeBatchSize)
+        .def("pending_trade_count", &Worker::pendingTradeCount)
+        // THE ESCAPE HATCH for commit-on-success: an unrecordable batch is
+        // retained and retried by every flush, and calculate() flushes -- so
+        // without this a Python caller that hits one has no way out short of
+        // rebuilding the worker.
+        .def("discard_pending_trades", &Worker::discardPendingTrades)
+        .def("flush_pending_trades", [TradeIdArray](Worker& w) {
+            return ids_to_numpy<TradeId>(w.flushPendingTrades(), TradeIdArray);
+        })
+        .def("kernel_count", [](const Worker& w) { return w.getKernels().size(); })
 
         // Price results
         .def("get_price", &Worker::getPrice)

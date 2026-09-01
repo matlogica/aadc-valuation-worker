@@ -123,6 +123,16 @@ public:
      * \return Sensitivity ID for this input
      * \throws std::runtime_error if strict mode and input not pre-registered
      */
+    //! Would consolidateFromMarketInput(name, ...) succeed? Decidable without mutating.
+    /*! Mirrors MarketInputRegistry::canConsolidate, and exists for the same
+        reason: registration must be able to reject a kernel BEFORE it starts
+        mutating registries. This registry has its OWN strict-mode gate,
+        independent of the market-input one, and a pre-check that consulted
+        only the latter left this throw live after the point of no return. */
+    bool canConsolidate(const std::string& marketInputName) const {
+        return allowUnregistered_ || sensiNameToId_.find(marketInputName) != sensiNameToId_.end();
+    }
+
     SensitivityId consolidateFromMarketInput(const std::string& marketInputName, MarketInputId marketInputId) {
         auto it = sensiNameToId_.find(marketInputName);
         if (it != sensiNameToId_.end()) {
