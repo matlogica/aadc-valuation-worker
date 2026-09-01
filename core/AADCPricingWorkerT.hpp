@@ -18,6 +18,7 @@
 #include "CashflowBackend.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -179,6 +180,75 @@ public:
     void setCompileBackend(int backend) { compileBackend_ = backend; }
     int compileBackend() const { return compileBackend_; }
     bool compileSealedKernels() const { return compileSealed_; }
+
+    // ─────────────────────────────────────────────────────────────────
+    // P&L baseline store
+    // ─────────────────────────────────────────────────────────────────
+
+    //! Supply reference marks to difference against. Base ccy, never recomputed.
+    /*! Baselines come from the caller's end-of-cycle feed (or a prior tick this
+        worker produced). They are NOT re-priced here: re-pricing a stale market
+        is how a P&L report starts disagreeing with the marks the desk signed
+        off. This keeps the store a pure ledger.
+
+        Idempotent per (kind, trade): a later call overwrites. Unknown trade ids
+        are accepted and simply never match a live trade -- rejecting them would
+        make a book transfer fail on stale rows in a feed. */
+    void setPnlBaselines(PnlBaselineKind kind,
+                         const std::vector<TradeId>& tradeIds,
+                         const std::vector<double>& pvBase) {
+        if (tradeIds.size() != pvBase.size()) {
+            throw std::runtime_error(
+                "AADCPricingWorkerT::setPnlBaselines: tradeIds size (" +
+                std::to_string(tradeIds.size()) + ") != pvBase size (" +
+                std::to_string(pvBase.size()) + ")");
+        }
+        auto& store = pnlBaselines_[static_cast<size_t>(kind)];
+        for (size_t i = 0; i < tradeIds.size(); ++i) store[tradeIds[i]] = pvBase[i];
+    }
+
+    //! Drop baselines of one kind (a new day/month/year starts).
+    //! Turn off the one-forward-per-kernel inception capture at add time.
+    /*! With it off a trade booked intraday has no reference mark and lands in
+        tradesMissingBaseline instead of contributing to P&L. Only worth it if
+        add-time latency is being shaved and intraday P&L is not wanted. */
+    void setCapturePnlInception(bool on) { capturePnlInception_ = on; }
+    bool capturePnlInception() const { return capturePnlInception_; }
+
+    //! The mark a trade's P&L is measured from (SOD baseline, else inception).
+    double getPnlReferenceMark(TradeId tradeId) const { return pnlReferenceMark(tradeId); }
+
+
+    void clearPnlBaselines(PnlBaselineKind kind) {
+        pnlBaselines_[static_cast<size_t>(kind)].clear();
+    }
+
+    size_t pnlBaselineCount(PnlBaselineKind kind) const {
+        return pnlBaselines_[static_cast<size_t>(kind)].size();
+    }
+
+    //! Roll-up for one scope. calculate() must have run with computePnl.
+    const PnlAggregate& getPnlAggregate(ScopeId scopeId) const {
+        auto it = pnlAggregates_.find(scopeId);
+        if (it == pnlAggregates_.end()) {
+            throw std::runtime_error(
+                "AADCPricingWorkerT::getPnlAggregate: no P&L for scope " +
+                std::to_string(scopeId.value) +
+                " (calculate() must run with computePnl=true, and the scope must "
+                "be in scopeIds)");
+        }
+        return it->second;
+    }
+
+    //! Scopes that have a roll-up, in the order calculate() produced them.
+    const std::vector<ScopeId>& getPnlScopeIds() const { return pnlScopeOrder_; }
+
+    std::vector<PnlAggregate> getPnlAggregates() const {
+        std::vector<PnlAggregate> out;
+        out.reserve(pnlScopeOrder_.size());
+        for (ScopeId s : pnlScopeOrder_) out.push_back(pnlAggregates_.at(s));
+        return out;
+    }
 
     //! Kernels sealed with compiled code so far, and the segment counts.
     size_t compiledKernelCount() const { return compiledKernels_; }
@@ -392,6 +462,7 @@ public:
         auto ids = registerTradesFromKernel(kernel, kernelIndex, tradeIds, effectiveScopeIds);
         kernels_.push_back(kernel);
         runDeferredStorage();
+        capturePnlInceptionMarks(kernel, ids);
         return ids;
     }
 
@@ -409,6 +480,10 @@ public:
     }
 
     //! Cancel trades (set weight to 0)
+    //! Cancel a trade: it is an ERRONEOUS BOOKING and leaves the book entirely.
+    /*! Weight 0 removes it from pricing, and the P&L roll-up drops it with no
+        trace -- see PnlAggregate. Closing a position OUT is a different thing:
+        book an offsetting trade, and both legs keep contributing normally. */
     void cancelTrades(const std::vector<TradeId>& tradeIds) {
         for (TradeId tradeId : tradeIds) {
             setTradeWeight(tradeId, 0.0);
@@ -1106,6 +1181,11 @@ public:
             if (!trKernels.empty()) anyTradeRisk_ = true;
         }
 
+        // P&L roll-up. Pure arithmetic over the per-trade prices the forward pass
+        // just wrote -- no forward, no reverse, no pricing. Requires tradeLevel,
+        // because it reads the same dense slots getPrices() reads.
+        if (options.computePnl) rollUpPnlAggregates(targetScopes);
+
         marketInputRegistry_.clearDirty();
         hasCalculated_ = true;
 
@@ -1733,6 +1813,22 @@ public:
             resultStorage_->storeNameMappings(scopeNames, bucketNames, sensitivityNames, tradeNames, tradeScopes);
         }
 
+        // P&L, when the tick computed it. Pushed as parallel vectors so a
+        // backend writes one row per scope without re-deriving the order.
+        if (options.storePnl && !pnlScopeOrder_.empty()) {
+            std::vector<ScopeId> ids;
+            std::vector<PnlAggregate> aggs;
+            ids.reserve(pnlScopeOrder_.size());
+            aggs.reserve(pnlScopeOrder_.size());
+            for (ScopeId sid : pnlScopeOrder_) {
+                auto it = pnlAggregates_.find(sid);
+                if (it == pnlAggregates_.end()) continue;
+                ids.push_back(sid);
+                aggs.push_back(it->second);
+            }
+            resultStorage_->storePnlAggregates(options.calculationId, ids, aggs);
+        }
+
         resultStorage_->storeTimings(lastCalcStartMs_, lastPricingEndMs_);
         // ── Cashflows ────────────────────────────────────────────────────
         // Aggregates are the fast-path payload. Per-flow value vectors go only
@@ -1854,6 +1950,124 @@ protected:
                     break;
                 }
             }
+        }
+    }
+
+    //! Price the freshly recorded kernel and keep each trade's NPV as its
+    //! inception mark.
+    /*! Free of a market update by construction: the workspace still holds the
+        values the tape was recorded against, so one forward replays the trade at
+        exactly the market it was booked on. That is the definition of the
+        day-1 mark -- taking it from a later tick would fold market movement into
+        the markup.
+
+        One forward per kernel, only at add time. At 10 trades/kernel that is
+        ~1/10th of a forward per trade against a recording cost measured in
+        hundreds of microseconds per trade, so it does not move day-opening. */
+    void capturePnlInceptionMarks(const KernelPtr& kernel,
+                                  const std::vector<TradeId>& ids) {
+        if (!capturePnlInception_ || ids.empty()) return;
+        std::vector<double> pv;
+        try {
+            // The workspace does NOT hold the recorded input values after
+            // stopRecording -- measured: replaying without priming returned the
+            // notional, not the NPV. Prime from the consolidated registry, the
+            // same way calculate()'s forward pass does, so the mark is the
+            // trade's price at the market prevailing when it was booked.
+            const size_t kernelIndex = kernels_.size() - 1;
+            if (kernelIndex < kernelInputToConsolidated_.size()) {
+                const auto& mapping = kernelInputToConsolidated_[kernelIndex];
+                for (size_t i = 0; i < kernel->market_inputs.size() && i < mapping.size(); ++i)
+                    kernel->setInputValue(i, marketInputRegistry_.computeKernelValue(mapping[i]));
+            }
+            pv = kernel->runForward();
+        } catch (...) {
+            // A kernel that cannot price has no inception mark. Those trades
+            // fall through to tradesMissingBaseline rather than taking a wrong
+            // one -- the report says "unknown", which is recoverable, instead of
+            // quietly booking a fabricated day-1 P&L, which is not.
+            return;
+        }
+        for (TradeId id : ids) {
+            const auto& info = tradeRegistry_.getTradeInfo(id);
+            if (info.outputIndex < pv.size()) pnlInception_[id] = pv[info.outputIndex];
+        }
+    }
+
+
+    //! The mark a trade's P&L is measured from: its SOD baseline if it existed
+    //! at start of day, otherwise the inception mark from when it was booked.
+    double pnlReferenceMark(TradeId tradeId) const {
+        const auto& sod = pnlBaselines_[static_cast<size_t>(PnlBaselineKind::StartOfDay)];
+        auto it = sod.find(tradeId);
+        if (it != sod.end()) return it->second;
+        auto inc = pnlInception_.find(tradeId);
+        return inc != pnlInception_.end() ? inc->second : 0.0;
+    }
+
+    //! Difference current per-trade PVs against the stored baselines, per scope.
+    /*! Reads the SAME dense slots getPrices() reads, so P&L cannot disagree with
+        the trade NPVs or (by the cashflow identity) the cashflow report.
+
+        CANCELLED TRADES ARE SKIPPED ENTIRELY, not carried at weight 0. Both are
+        defensible and they differ: skipping makes the dailyPnl change equal the
+        NEGATIVE OF THE CANCELLED TRADE'S OWN DAILY P&L, while a weight-0 carry
+        would leave -baseline behind and make the change equal -current. The
+        design's acceptance criterion 3 specifies the former, and it matches the
+        cashflow view, which also drops a weight-0 trade's flows -- so the two
+        reports move by the same `current` delta, which is the property that
+        makes them reconcilable. */
+    void rollUpPnlAggregates(const std::vector<ScopeId>& targetScopes) {
+        pnlAggregates_.clear();
+        pnlScopeOrder_ = targetScopes;
+
+        const auto& sod = pnlBaselines_[static_cast<size_t>(PnlBaselineKind::StartOfDay)];
+        const auto& me  = pnlBaselines_[static_cast<size_t>(PnlBaselineKind::MonthEnd)];
+        const auto& ye  = pnlBaselines_[static_cast<size_t>(PnlBaselineKind::YearEnd)];
+
+        for (ScopeId scopeId : targetScopes) {
+            PnlAggregate agg;
+            for (TradeId tradeId : scopeRegistry_.getTradesInScope(scopeId)) {
+                const auto& info = tradeRegistry_.getTradeInfo(tradeId);
+                // CANCELLED = erroneous booking. It leaves the report entirely:
+                // nothing to `current`, nothing to any P&L line. Not close-out
+                // accounting -- see PnlAggregate for why the two differ.
+                if (info.cancelled || info.weight == 0.0) continue;
+
+                const size_t slot = info.denseSlot;
+                if (slot >= tradePriceFlat_.size() || !tradeHasPrice_[slot]) continue;
+                const double cur = tradePriceFlat_[slot];
+                agg.current += cur;
+
+                auto itSod = sod.find(tradeId);
+                if (itSod != sod.end()) {
+                    // ── Present at start of day: pure market P&L ────────────
+                    agg.dailyPnl += cur - itSod->second;
+                    auto itMe = me.find(tradeId);
+                    agg.mtdPnl += cur - (itMe != me.end() ? itMe->second : itSod->second);
+                    auto itYe = ye.find(tradeId);
+                    agg.ytdPnl += cur - (itYe != ye.end() ? itYe->second : itSod->second);
+                    continue;
+                }
+
+                auto itInc = pnlInception_.find(tradeId);
+                if (itInc == pnlInception_.end()) {
+                    // No mark of any kind. Its P&L is unknown, so it is NOT
+                    // guessed at -- it is counted and named.
+                    ++agg.tradesMissingBaseline;
+                    continue;
+                }
+
+                // ── Booked intraday: split day-1 markup from market move ────
+                const double dayOne = itInc->second;
+                const double moved  = cur - dayOne;
+                agg.inceptionPnl += dayOne;
+                agg.newTradePnl  += moved;
+                agg.dailyPnl     += moved;
+                agg.mtdPnl       += moved;
+                agg.ytdPnl       += moved;
+            }
+            pnlAggregates_[scopeId] = agg;
         }
     }
 
@@ -2307,6 +2521,7 @@ protected:
         auto ids = registerTradesFromKernel(kernel, kernelIndex, {}, scopeIds);
         kernels_.push_back(kernel);
         runDeferredStorage();          // only now that the kernel really exists
+        capturePnlInceptionMarks(kernel, ids);
         // Counted only once the kernel is committed. Bumped before
         // registration, a rejected kernel inflated them permanently.
         if (cs.compiled) {
@@ -2531,6 +2746,15 @@ protected:
         ids, and (for the schema push) re-registered every cashflow row a second
         time. Queued here and drained after kernels_.push_back, so a storage
         outage is a storage outage rather than corruption of the worker. */
+    //! [StartOfDay, MonthEnd, YearEnd] -> (trade -> reference PV, base ccy).
+    std::array<std::unordered_map<TradeId, double>, 3> pnlBaselines_;
+    //! Trade -> NPV at the instant it was recorded. The reference mark for a
+    //! trade booked intraday, and the day-1 markup it was written at.
+    std::unordered_map<TradeId, double> pnlInception_;
+    bool capturePnlInception_ = true;
+    std::unordered_map<ScopeId, PnlAggregate> pnlAggregates_;
+    std::vector<ScopeId> pnlScopeOrder_;
+
     std::vector<std::function<void()>> deferredStorage_;
 
     void runDeferredStorage() {

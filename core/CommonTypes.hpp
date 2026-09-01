@@ -400,11 +400,66 @@ struct CashflowAggregationSpec {
     bool applyTradeWeights = true;
 };
 
+//! Which reference mark a P&L difference is taken against.
+enum class PnlBaselineKind { StartOfDay, MonthEnd, YearEnd };
+
+//! Per-scope P&L roll-up. Arithmetic over per-trade base-ccy NPVs the forward
+//! pass already produced -- NO pricing, no extra forward or reverse.
+struct PnlAggregate {
+    double current     = 0.0;   //!< Current PV of LIVE trades -- the position value
+    double dailyPnl    = 0.0;   //!< Market P&L since each trade's reference mark
+    double mtdPnl      = 0.0;   //!< vs MonthEnd  (falls back to StartOfDay -- see below)
+    double ytdPnl      = 0.0;   //!< vs YearEnd   (falls back to StartOfDay)
+    double newTradePnl = 0.0;   //!< Part of dailyPnl earned by trades booked TODAY
+    double inceptionPnl = 0.0;  //!< Day-1 mark of trades booked today (see below)
+    int    tradesMissingBaseline = 0;
+
+    /*! EVERY TRADE HAS A REFERENCE MARK, and P&L is measured from it:
+          - present at start of day  -> the StartOfDay baseline
+          - booked intraday          -> its INCEPTION MARK, the NPV at the moment
+                                        it was recorded
+
+        That second case is why a new deal does not dump its whole MTM into the
+        day's P&L. A trade booked at off-market terms is worth something the
+        instant it is written; that is day-1 markup, not market P&L, and a desk
+        that mixes the two cannot tell a good trade from a lucky afternoon. So
+        the two are reported separately:
+
+            inceptionPnl  = NPV at booking          (day-1, earned by dealing)
+            newTradePnl   = current - NPV at booking (market move since booking)
+
+        and the trade's total contribution today is the sum, which is just its
+        current MTM. `dailyPnl` includes `newTradePnl` and excludes
+        `inceptionPnl`, so dailyPnl stays a pure market-move number.
+
+        CANCELLATION ERASES. A cancelled trade is an ERRONEOUS BOOKING -- it
+        should never have been in the book -- so it leaves the report entirely:
+        0 to `current`, 0 to `dailyPnl`, no trace. Its P&L does not become
+        realised, because there was no position to realise.
+
+        This is deliberately NOT close-out accounting. Closing a position out is
+        a different operation: you book an offsetting trade, both legs stay in
+        the book, and their P&L flows through normally. Cancellation is the
+        booking-error path, and the two must not be conflated -- treating an
+        erroneous booking as realised P&L puts money on the desk's day that was
+        never made. */
+
+    /*! PERIOD FALLBACK, a real reporting decision: a trade with a
+        StartOfDay baseline but no MonthEnd/YearEnd one contributes to mtd/ytd
+        against its SOD mark. That is exactly right on the first day of a period
+        and understates mid-period. The alternative -- counting only trades that
+        carry the period baseline -- silently drops trades from the total, which
+        is worse in a report that is supposed to foot. Feed month-end and
+        year-end marks to make it exact. */
+};
+
 struct CalculateOptions {
     bool computeRisk = false;              //!< Run reverse pass for scope-level sensitivities
     bool tradeLevelRisk = false;           //!< Run reverse pass for per-trade sensitivities
     bool tradeLevel = true;                //!< Cache per-trade results
     bool storeSensitivities = false;       //!< Store per-input sensitivities to ResultStorage (not just bucketed)
+    bool computePnl = false;               //!< Roll up a PnlAggregate per scope after pricing
+    bool storePnl = false;                 //!< Push the PnlAggregates to ResultStorage
     int64_t calculationId = 0;             //!< User-provided calculation update ID, passed to ResultStorage
     std::vector<ScopeId> scopeIds;         //!< Empty = all scopes
 

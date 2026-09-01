@@ -142,19 +142,22 @@ public:
                             MarketInputType type) {
         auto existingIt = nameToId_.find(name);
         if (existingIt != nameToId_.end()) {
-            // Input already registered - update metadata
+            // Input already registered - refresh metadata, KEEP THE LIVE VALUE.
+            //
+            // Overwriting values_[index] here reset the whole book's market data
+            // to record-time values on every add_trades(): book a deal at 11:00
+            // and every curve snapped back to this morning, silently. Measured
+            // on testdata/fxzero -- a 2% bump applied at 10:00 was gone after
+            // the next add, taking the day's P&L with it.
+            //
+            // The live value belongs to updateMarketData(). Recording only
+            // discovers WHICH inputs exist and what they were worth when the
+            // tape was cut; the recordingValue is kept for that purpose
+            // (getRecordingValue) and no longer leaks into the live market.
             size_t index = idToIndex_[existingIt->second];
             times_[index] = time;
             types_[index] = type;
-
-            // Set initial value based on type
-            if (type == MarketInputType::DiscountFactor) {
-                // Convert DF back to zero rate
-                double zr = (time > 0.0) ? -std::log(recordingValue) / time : 0.0;
-                values_[index] = zr;
-            } else {
-                values_[index] = recordingValue;
-            }
+            recordingValues_[index] = recordingValue;
 
             return index;
         }

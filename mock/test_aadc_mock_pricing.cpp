@@ -2633,3 +2633,314 @@ TEST(IncrementalBatching, ImmediatePathFlushesThePendingBatch) {
     for (const auto& k : w->getKernels())
         EXPECT_GT(k->trade_outputs.size(), 0u) << "an empty kernel is replayed every tick";
 }
+
+// ═══════════════════════════════════════════════════════════════════════
+// P&L baseline store. Acceptance criteria 1-6 of docs/pnl-baseline-store.md.
+// The roll-up adds NO pricing: it differences the per-trade PVs the forward
+// pass already wrote against supplied reference marks.
+// ═══════════════════════════════════════════════════════════════════════
+
+namespace {
+//! Book, price, and return (worker, scope, ids) with per-trade results live.
+struct PnlFixture {
+    std::shared_ptr<MockConfig> config = std::make_shared<MockConfig>();
+    std::unique_ptr<AADCMockPricingWorker> w;
+    ScopeId scope;
+    std::vector<TradeId> ids;
+
+    explicit PnlFixture(int n = 4) {
+        config->build();
+        w = std::make_unique<AADCMockPricingWorker>(config);
+        scope = w->registerAggregationScope("DESK");
+        std::string book;
+        for (int i = 0; i < n; ++i)
+            book += (i ? ";" : "") + std::string("T") + std::to_string(i) +
+                    ":Swap:" + std::to_string(100000 + i * 10000) +
+                    ":0.05:USD-SOFR::15-Jan-2024:13-Jan-2029";
+        ids = w->addTrades(book, {scope});
+    }
+    CalculateOptions opts(bool pnl = true) {
+        CalculateOptions o;
+        o.tradeLevel = true;
+        o.computePnl = pnl;
+        return o;
+    }
+    std::vector<double> prices() {
+        std::vector<double> v;
+        for (TradeId t : ids) v.push_back(w->getPrice(t));
+        return v;
+    }
+};
+}  // namespace
+
+//! Criterion 1: with SOD baselines from a prior tick, `current` per scope equals
+//! getPriceByScope. P&L and trade NPVs agree by construction, not by tolerance.
+TEST(PnlBaselineStore, CurrentReconcilesToScopeNpv) {
+    PnlFixture f;
+    auto o = f.opts();
+    f.w->calculate(o);
+    f.w->setPnlBaselines(PnlBaselineKind::StartOfDay, f.ids, f.prices());
+    f.w->calculate(o);
+
+    const auto& agg = f.w->getPnlAggregate(f.scope);
+    EXPECT_DOUBLE_EQ(agg.current, f.w->getPriceByScope(f.scope));
+    EXPECT_DOUBLE_EQ(agg.dailyPnl, 0.0) << "unmoved market must show zero daily P&L";
+    EXPECT_EQ(agg.tradesMissingBaseline, 0);
+}
+
+//! A trade booked intraday is marked at INCEPTION, and its contribution splits:
+//! day-1 markup (what it was worth the moment it was written) vs market move
+//! since. Mixing them means a desk cannot tell a good trade from a lucky
+//! afternoon.
+TEST(PnlBaselineStore, NewDealSplitsDayOneFromMarketMove) {
+    PnlFixture f;
+    auto o = f.opts();
+    f.w->calculate(o);
+    f.w->setPnlBaselines(PnlBaselineKind::StartOfDay, f.ids, f.prices());
+
+    auto fresh = f.w->addTrades(
+        "LATE:Swap:500000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {f.scope});
+    ASSERT_EQ(fresh.size(), 1u);
+    f.w->calculate(o);
+
+    const auto& agg = f.w->getPnlAggregate(f.scope);
+    const double dayOne = f.w->getPnlReferenceMark(fresh[0]);
+    EXPECT_NE(dayOne, 0.0) << "inception mark must be captured at add time";
+
+    // No market move since booking, so ALL of it is day-1 and none is P&L.
+    EXPECT_NEAR(agg.inceptionPnl, dayOne, 1e-6);
+    EXPECT_NEAR(agg.newTradePnl, 0.0, 1e-6) << "unmoved market earns nothing";
+    EXPECT_NEAR(agg.dailyPnl, 0.0, 1e-6)   << "day-1 markup is not market P&L";
+    EXPECT_EQ(agg.tradesMissingBaseline, 0) << "it has an inception mark";
+
+    // The trade still shows up in the position.
+    EXPECT_DOUBLE_EQ(agg.current, f.w->getPriceByScope(f.scope));
+    // ... and total contribution is its full MTM: day-1 + move.
+    EXPECT_NEAR(agg.inceptionPnl + agg.newTradePnl, f.w->getPrice(fresh[0]), 1e-6);
+}
+
+//! Once the market moves, the new trade earns market P&L from its inception
+//! mark -- not from zero, which would double-count the day-1 markup.
+TEST(PnlBaselineStore, NewDealEarnsFromItsInceptionMark) {
+    PnlFixture f;
+    auto o = f.opts();
+    f.w->calculate(o);
+    f.w->setPnlBaselines(PnlBaselineKind::StartOfDay, f.ids, f.prices());
+
+    auto fresh = f.w->addTrades(
+        "LATE:Swap:500000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {f.scope});
+    const double dayOne = f.w->getPnlReferenceMark(fresh[0]);
+
+    // Move the market, then re-tick.
+    auto ids = f.w->getMarketInputIds();
+    auto vals = f.w->getMarketData(ids);
+    for (auto& v : vals) v *= 1.05;
+    f.w->updateMarketData(ids, vals);
+    f.w->calculate(o);
+
+    const auto& agg = f.w->getPnlAggregate(f.scope);
+    EXPECT_NEAR(agg.newTradePnl, f.w->getPrice(fresh[0]) - dayOne, 1e-6);
+    EXPECT_NEAR(agg.inceptionPnl, dayOne, 1e-6) << "day-1 does not drift with the market";
+}
+
+//! A cancelled trade is an ERRONEOUS BOOKING: it leaves the report entirely.
+//! Nothing to `current`, nothing to `dailyPnl` -- no trace. Money "made" by a
+//! trade that should never have been booked was never made.
+TEST(PnlBaselineStore, CancellationErasesTheTradeCompletely) {
+    PnlFixture f;
+    auto o = f.opts();
+    f.w->calculate(o);
+
+    auto base = f.prices();
+    for (auto& b : base) b -= 1000.0;          // each trade is up 1000 on the day
+    f.w->setPnlBaselines(PnlBaselineKind::StartOfDay, f.ids, base);
+    f.w->calculate(o);
+
+    const double dailyBefore = f.w->getPnlAggregate(f.scope).dailyPnl;
+    const double curBefore   = f.w->getPnlAggregate(f.scope).current;
+    const double victimCur   = f.w->getPrice(f.ids[0]);
+    const double victimDaily = victimCur - base[0];
+
+    f.w->cancelTrades({f.ids[0]});
+    f.w->calculate(o);
+    const auto& after = f.w->getPnlAggregate(f.scope);
+
+    EXPECT_NEAR(after.dailyPnl, dailyBefore - victimDaily, 1e-6)
+        << "an erroneous booking must take its P&L with it";
+    EXPECT_NEAR(after.current, curBefore - victimCur, 1e-6);
+    EXPECT_DOUBLE_EQ(after.current, f.w->getPriceByScope(f.scope));
+}
+
+//! And it stays gone: later market moves cannot resurrect any part of it.
+TEST(PnlBaselineStore, CancelledTradeStaysOutAfterAMarketMove) {
+    PnlFixture f;
+    auto o = f.opts();
+    f.w->calculate(o);
+    auto base = f.prices();
+    for (auto& b : base) b -= 1000.0;
+    f.w->setPnlBaselines(PnlBaselineKind::StartOfDay, f.ids, base);
+    f.w->cancelTrades({f.ids[0]});
+    f.w->calculate(o);
+
+    auto ids = f.w->getMarketInputIds();
+    auto vals = f.w->getMarketData(ids);
+    for (auto& v : vals) v *= 1.10;
+    f.w->updateMarketData(ids, vals);
+    f.w->calculate(o);
+
+    // The scope total is exactly the three surviving trades.
+    double expected = 0.0;
+    for (size_t i = 1; i < f.ids.size(); ++i) expected += f.w->getPrice(f.ids[i]);
+    EXPECT_NEAR(f.w->getPnlAggregate(f.scope).current, expected, 1e-6);
+    EXPECT_DOUBLE_EQ(f.w->getPnlAggregate(f.scope).current,
+                     f.w->getPriceByScope(f.scope));
+}
+
+//! Restoring puts it back, counted exactly once.
+TEST(PnlBaselineStore, RestoreBringsTheTradeBackOnce) {
+    PnlFixture f;
+    auto o = f.opts();
+    f.w->calculate(o);
+    auto base = f.prices();
+    for (auto& b : base) b -= 1000.0;
+    f.w->setPnlBaselines(PnlBaselineKind::StartOfDay, f.ids, base);
+    f.w->calculate(o);
+    const double dailyBefore = f.w->getPnlAggregate(f.scope).dailyPnl;
+
+    f.w->cancelTrades({f.ids[0]});
+    f.w->calculate(o);
+    f.w->restoreTrades({f.ids[0]});
+    f.w->calculate(o);
+
+    EXPECT_NEAR(f.w->getPnlAggregate(f.scope).dailyPnl, dailyBefore, 1e-6);
+}
+
+//! Criterion 4: a trade with NO mark of any kind never throws and never
+//! pollutes dailyPnl -- its P&L is unknown, so it is named, not guessed at.
+//! Reachable only with inception capture off, which is the point of the switch.
+TEST(PnlBaselineStore, MissingBaselineIsSafeAndCounted) {
+    PnlFixture f;
+    f.w->setCapturePnlInception(false);
+    auto o = f.opts();
+    f.w->calculate(o);
+
+    auto late = f.w->addTrades(
+        "LATE:Swap:500000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {f.scope});
+    ASSERT_EQ(late.size(), 1u);
+    EXPECT_NO_THROW(f.w->calculate(o));
+
+    const auto& agg = f.w->getPnlAggregate(f.scope);
+    // The fixture's morning trades were added before capture was switched off,
+    // so they carry marks; only the late one does not.
+    EXPECT_EQ(agg.tradesMissingBaseline, 1);
+    EXPECT_DOUBLE_EQ(agg.current, f.w->getPriceByScope(f.scope))
+        << "position value is still reported even with no marks";
+}
+
+//! MTD/YTD fall back to the SOD mark when no period baseline was supplied, and
+//! use the period mark when it was. The fallback is a reporting decision, so it
+//! is pinned rather than left to be discovered.
+TEST(PnlBaselineStore, PeriodBaselinesAndTheirFallback) {
+    PnlFixture f;
+    auto o = f.opts();
+    f.w->calculate(o);
+    auto cur = f.prices();
+
+    auto sod = cur; for (auto& v : sod) v -= 100.0;
+    f.w->setPnlBaselines(PnlBaselineKind::StartOfDay, f.ids, sod);
+    f.w->calculate(o);
+    EXPECT_NEAR(f.w->getPnlAggregate(f.scope).mtdPnl,
+                f.w->getPnlAggregate(f.scope).dailyPnl, 1e-9)
+        << "with no month-end mark, MTD falls back to SOD";
+
+    auto me = cur; for (auto& v : me) v -= 500.0;
+    f.w->setPnlBaselines(PnlBaselineKind::MonthEnd, f.ids, me);
+    f.w->calculate(o);
+    const auto& agg = f.w->getPnlAggregate(f.scope);
+    EXPECT_NEAR(agg.mtdPnl, 500.0 * static_cast<double>(f.ids.size()), 1e-6);
+    EXPECT_NEAR(agg.dailyPnl, 100.0 * static_cast<double>(f.ids.size()), 1e-6);
+    EXPECT_NEAR(agg.ytdPnl, agg.dailyPnl, 1e-9) << "no year-end mark -> SOD";
+}
+
+//! Criterion 5: the roll-up adds no pricing. Cheap proxy for "within noise":
+//! the prices are bit-identical with and without it.
+TEST(PnlBaselineStore, RollUpAddsNoPricing) {
+    PnlFixture f;
+    auto off = f.opts(false);
+    f.w->calculate(off);
+    auto without = f.prices();
+    const double npvWithout = f.w->getPriceByScope(f.scope);
+
+    f.w->setPnlBaselines(PnlBaselineKind::StartOfDay, f.ids, without);
+    auto on = f.opts(true);
+    f.w->calculate(on);
+    auto with = f.prices();
+
+    EXPECT_TRUE(bitwiseEqual(without, with)) << "computePnl must not perturb pricing";
+    EXPECT_DOUBLE_EQ(f.w->getPriceByScope(f.scope), npvWithout);
+}
+
+//! Reading P&L without asking for it must fail loudly, not return zeros -- the
+//! same discipline getTradeSensitivityValues uses for tradeLevelRisk.
+TEST(PnlBaselineStore, ReadingWithoutComputePnlThrows) {
+    PnlFixture f;
+    f.w->calculate(f.opts(false));
+    EXPECT_THROW(f.w->getPnlAggregate(f.scope), std::runtime_error);
+}
+
+//! Mismatched vector lengths are a caller bug worth naming at the call site.
+TEST(PnlBaselineStore, MismatchedBaselineVectorsThrow) {
+    PnlFixture f;
+    EXPECT_THROW(f.w->setPnlBaselines(PnlBaselineKind::StartOfDay, f.ids, {1.0}),
+                 std::runtime_error);
+}
+
+//! storePnl pushes one row per scope through the ResultStorage hook.
+TEST(PnlBaselineStore, StorePnlPushesAggregates) {
+    PnlFixture f;
+    auto storage = std::make_shared<InMemoryResultStorage>();
+    f.w->setResultStorage(storage);
+
+    auto o = f.opts();
+    o.storePnl = true;
+    f.w->calculate(o);
+    f.w->setPnlBaselines(PnlBaselineKind::StartOfDay, f.ids, f.prices());
+    f.w->calculate(o);
+
+    EXPECT_GT(storage->pnlPushCount(), 0);
+    ASSERT_EQ(storage->pnlAggregates().count(f.scope), 1u);
+    EXPECT_DOUBLE_EQ(storage->pnlAggregates().at(f.scope).current,
+                     f.w->getPnlAggregate(f.scope).current);
+}
+
+//! Booking a trade must not move the market. consolidateInput used to overwrite
+//! the live value of an ALREADY-KNOWN input with its record-time value, so every
+//! add_trades() silently reset the whole book to the morning's market -- and took
+//! the day's P&L with it, because every trade was suddenly back at its SOD mark.
+TEST(MarketInputRegistryLiveValues, AddingTradesDoesNotResetTheMarket) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    ScopeId scope = w->registerAggregationScope("DESK");
+    w->addTrades("A:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope});
+
+    CalculateOptions o; o.tradeLevel = true; o.computePnl = true;
+    w->calculate(o);
+
+    auto mkt = w->getMarketInputIds();
+    auto bumped = w->getMarketData(mkt);
+    for (auto& v : bumped) v *= 1.02;
+    w->updateMarketData(mkt, bumped);
+    w->calculate(o);
+    const double movedPrice = w->getPrice(w->getTradeId("A"));
+
+    // Book a second trade. The market must be untouched by it.
+    w->addTrades("B:Swap:200000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope});
+    auto afterAdd = w->getMarketData(mkt);
+    EXPECT_TRUE(bitwiseEqual(bumped, afterAdd))
+        << "add_trades reset the live market to record-time values";
+
+    w->calculate(o);
+    EXPECT_DOUBLE_EQ(w->getPrice(w->getTradeId("A")), movedPrice)
+        << "an existing trade must not re-price because a new one was booked";
+}
