@@ -6,10 +6,16 @@
  */
 
 #include "AADCMockPricing.hpp"
+#include <algorithm>
+#include "../core/KernelThreadPool.hpp"
 #include "AADCMockPricingWorker.hpp"
 
 #include <gtest/gtest.h>
 #include <cmath>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
 
 using namespace aadc_liverisk;
 using namespace aadc_liverisk::mock;
@@ -1387,4 +1393,1243 @@ TEST(CashflowBackendSeam, WorkerOwnsAccumulationNotTheBackend) {
     EXPECT_LT(out, 0.0);
     EXPECT_NEAR(net, w->getPriceByScope(scope), 1e-6);
     EXPECT_EQ(w->cashflowCapabilities().backendId, "mock");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Multi-threaded risk
+//
+// The contract these pin down is not "MT is fast" but "MT changes nothing".
+// Threads partition KERNELS because a kernel owns one workspace, and the one
+// genuinely shared accumulator (scope sensitivities) is folded back in
+// ascending kernel order -- so the answer has to be BITWISE identical to the
+// serial loop, not merely close. EXPECT_DOUBLE_EQ would pass on a merge that
+// summed per-thread partials in scheduler order and silently made the last
+// bits of a scope delta depend on machine load; memcmp does not.
+// ═══════════════════════════════════════════════════════════════════════════
+namespace {
+
+//! Book laid out so the threading has something to get wrong: many kernels,
+//! several trades per kernel, and kernels shared between two scopes (which is
+//! what makes a kernel carry more than one reverse pass in the scope loop).
+std::unique_ptr<AADCMockPricingWorker> makeMtRiskWorker(
+    ScopeId& all, ScopeId& evens, ScopeId& odds, size_t nKernels, size_t perKernel) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+
+    all   = w->registerAggregationScope("ALL");
+    evens = w->registerAggregationScope("EVENS");
+    odds  = w->registerAggregationScope("ODDS");
+
+    for (size_t k = 0; k < nKernels; ++k) {
+        std::string data;
+        for (size_t t = 0; t < perKernel; ++t) {
+            size_t n = k * perKernel + t;
+            if (!data.empty()) data += ";";
+            if (n % 3 == 0) {
+                data += "T" + std::to_string(n) + ":Swap:" + std::to_string(100000 + n * 7) +
+                        ":0.05:USD-SOFR::15-Jan-2024:13-Jan-2029";
+            } else if (n % 3 == 1) {
+                data += "T" + std::to_string(n) + ":FxFwd:" + std::to_string(50000 + n * 3) +
+                        ":1.08:USD-SOFR:EURUSD:15-Jan-2024:14-Jan-2025";
+            } else {
+                data += "T" + std::to_string(n) + ":Swap:" + std::to_string(250000 + n * 11) +
+                        ":0.04:EUR-ESTR::15-Jan-2024:13-Jan-2029";
+            }
+        }
+        w->addTrades(data, {all, (k % 2 == 0) ? evens : odds});
+    }
+    return w;
+}
+
+//! Every scope value then every trade value, in a fixed order, so two runs can
+//! be compared byte for byte.
+std::vector<double> riskSnapshot(AADCMockPricingWorker& w, bool withTrades) {
+    std::vector<double> out;
+    for (ScopeId s : w.getAllScopeIds()) {
+        // DEFAULT holds no trades in this book, and a scope with no kernels is
+        // deliberately absent from the risk results in both the old loop and
+        // the new one -- asking for its values throws.
+        if (w.getTradesInScope(s).empty()) continue;
+        auto v = w.getScopeSensitivityValues(s);
+        out.insert(out.end(), v.begin(), v.end());
+    }
+    if (withTrades) {
+        for (TradeId t : w.getAllTradeIds()) {
+            auto v = w.getTradeSensitivityValues(t);
+            out.insert(out.end(), v.begin(), v.end());
+        }
+    }
+    return out;
+}
+
+bool bitwiseEqual(const std::vector<double>& a, const std::vector<double>& b) {
+    return a.size() == b.size() &&
+           std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
+}
+
+//! Every scope PRICE then every trade PRICE, fixed order. The forward pricing
+//! loop is threaded over kernels too, so prices need the same bitwise contract
+//! the sensitivities have -- and a scope price is a running sum over trades,
+//! which is exactly the kind of accumulation reassociation would move.
+std::vector<double> priceSnapshot(AADCMockPricingWorker& w) {
+    std::vector<double> out;
+    for (ScopeId s : w.getAllScopeIds()) {
+        if (w.getTradesInScope(s).empty()) continue;
+        out.push_back(w.getPriceByScope(s));
+    }
+    for (TradeId t : w.getAllTradeIds()) out.push_back(w.getPrice(t));
+    return out;
+}
+
+} // namespace
+
+TEST(MultiThreadedRisk, BitwiseIdenticalToSerial) {
+    ScopeId all, evens, odds;
+    auto w = makeMtRiskWorker(all, evens, odds, 37, 4);
+
+    CalculateOptions opts;
+    opts.computeRisk = true;
+    opts.tradeLevelRisk = true;
+
+    ASSERT_EQ(w->riskThreadCount(), 1u) << "the default must stay serial";
+    w->calculate(opts);
+    const std::vector<double> serial = riskSnapshot(*w, true);
+    ASSERT_FALSE(serial.empty());
+
+    for (size_t threads : {2u, 3u, 4u, 8u, 16u}) {
+        w->setRiskThreadCount(threads);
+        w->calculate(opts);
+        EXPECT_TRUE(bitwiseEqual(serial, riskSnapshot(*w, true)))
+            << "risk moved at " << threads << " threads";
+    }
+
+    // 0 means "ask the hardware" -- still an opt-in, and still exact.
+    w->setRiskThreadCount(0);
+    w->calculate(opts);
+    EXPECT_TRUE(bitwiseEqual(serial, riskSnapshot(*w, true)));
+    w->setRiskThreadCount(1);
+}
+
+//! The forward pricing loop is threaded over kernels as well, so PRICES carry
+//! the same contract as the sensitivities: identical to the last bit, not
+//! merely close. Trade prices come straight out of one kernel's workspace, but
+//! a SCOPE price is a running sum across kernels -- if that sum were ever folded
+//! in scheduler order instead of ascending kernel order, this is what would
+//! catch it.
+TEST(MultiThreadedRisk, PricesAreBitwiseIdenticalToSerial) {
+    ScopeId all, evens, odds;
+    auto w = makeMtRiskWorker(all, evens, odds, 31, 4);
+
+    CalculateOptions opts;
+    opts.tradeLevel = true;
+
+    ASSERT_EQ(w->riskThreadCount(), 1u) << "the default must stay serial";
+    w->calculate(opts);
+    const std::vector<double> serial = priceSnapshot(*w);
+    ASSERT_FALSE(serial.empty());
+
+    for (size_t threads : {2u, 3u, 4u, 8u, 16u}) {
+        w->setRiskThreadCount(threads);
+        w->calculate(opts);
+        EXPECT_TRUE(bitwiseEqual(serial, priceSnapshot(*w)))
+            << "prices moved at " << threads << " threads";
+    }
+
+    w->setRiskThreadCount(0);
+    w->calculate(opts);
+    EXPECT_TRUE(bitwiseEqual(serial, priceSnapshot(*w)));
+    w->setRiskThreadCount(1);
+}
+
+//! Cashflow accumulation reads the workspaces the threaded forward filled, but
+//! folds into ONE shared accumulator, so it is deliberately left serial and in
+//! ascending kernel order. This pins that: turning threads up must not move a
+//! single bit of the flow report.
+TEST(MultiThreadedRisk, CashflowsAreBitwiseIdenticalToSerial) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    auto ro = w->kernelRecorder().options();
+    ro.recordCashflows = true;               // RECORD-TIME switch, before addTrades
+    w->kernelRecorder().setOptions(ro);
+
+    ScopeId all = w->registerAggregationScope("ALL");
+    for (size_t k = 0; k < 17; ++k) {
+        std::string data;
+        for (size_t t = 0; t < 3; ++t) {
+            size_t n = k * 3 + t;
+            if (!data.empty()) data += ";";
+            data += "T" + std::to_string(n) + ":Swap:" + std::to_string(100000 + n * 13) +
+                    ":0.05:USD-SOFR::15-Jan-2024:13-Jan-2029";
+        }
+        w->addTrades(data, {all});
+    }
+
+    CalculateOptions opts;
+    opts.cashflowDetail = CashflowDetail::ScopeOnly;
+
+    // Every aggregate's value columns, in the order the roll-up emits them.
+    auto flowSnapshot = [&]() {
+        std::vector<double> out;
+        for (const auto& a : w->getCashflowAggregates()) {
+            out.push_back(a.presentValueBase);
+            out.push_back(a.presentValue);
+            out.push_back(a.inflowAmount);
+            out.push_back(a.outflowAmount);
+        }
+        out.push_back(w->getCashflowPvBaseByScope(all));
+        return out;
+    };
+
+    ASSERT_EQ(w->riskThreadCount(), 1u);
+    w->calculate(opts);
+    const std::vector<double> serial = flowSnapshot();
+    ASSERT_FALSE(serial.empty());
+
+    for (size_t threads : {2u, 4u, 8u, 16u}) {
+        w->setRiskThreadCount(threads);
+        w->calculate(opts);
+        EXPECT_TRUE(bitwiseEqual(serial, flowSnapshot()))
+            << "cashflows moved at " << threads << " threads";
+    }
+    w->setRiskThreadCount(1);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Incremental recording, batched
+//
+// A live feed adds one trade at a time. Each add_trades call recorded its own
+// kernel, and a kernel carries a tape, a workspace and a copy of the marked
+// market universe -- fixed cost paid once PER TRADE. Batching amortises it.
+// The contract is that it changes the memory, never the numbers.
+// ═══════════════════════════════════════════════════════════════════════════
+namespace {
+
+//! Exact bits of a double, so a comparison cannot be rounded into passing.
+std::uint64_t bitsOf(double d) {
+    std::uint64_t u;
+    std::memcpy(&u, &d, sizeof u);
+    return u;
+}
+
+//! Drip `n` trades in one at a time, as a live feed would.
+std::unique_ptr<AADCMockPricingWorker> dripWorker(size_t n, size_t batchSize,
+                                                  ScopeId& scope) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    w->setTradeBatchSize(batchSize);
+    scope = w->registerAggregationScope("DESK");
+    for (size_t i = 0; i < n; ++i) {
+        w->addTrades("T" + std::to_string(i) + ":Swap:" +
+                     std::to_string(100000 + i * 17) +
+                     ":0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope});
+    }
+    return w;
+}
+
+} // namespace
+
+TEST(IncrementalBatching, TenTradesPerKernelInsteadOfOne) {
+    ScopeId s1, s2;
+    auto unbatched = dripWorker(30, 1, s1);
+    auto batched   = dripWorker(30, 10, s2);
+
+    EXPECT_EQ(unbatched->getKernels().size(), 30u) << "one kernel per add, as before";
+    EXPECT_EQ(batched->getKernels().size(), 3u)    << "30 trades / 10 per batch";
+    EXPECT_EQ(unbatched->totalTradeCount(), 30u);
+    EXPECT_EQ(batched->totalTradeCount(), 30u) << "no trade may be lost to batching";
+}
+
+TEST(IncrementalBatching, ResultsAreBitwiseIdenticalToUnbatched) {
+    ScopeId s1, s2;
+    auto unbatched = dripWorker(30, 1, s1);
+    auto batched   = dripWorker(30, 10, s2);
+
+    CalculateOptions opts;
+    opts.tradeLevel = true;
+    opts.computeRisk = true;
+    opts.tradeLevelRisk = true;
+    unbatched->calculate(opts);
+    batched->calculate(opts);
+
+    // Compare by trade STRING id: batching changes which kernel a trade lands
+    // in, so numeric ids and kernel indices legitimately differ.
+    for (TradeId t : unbatched->getAllTradeIds()) {
+        const std::string name = unbatched->getTradeStringId(t);
+        const TradeId b = batched->getTradeId(name);
+        EXPECT_EQ(bitsOf(unbatched->getPrice(t)), bitsOf(batched->getPrice(b)))
+            << "price moved for " << name;
+        EXPECT_TRUE(bitwiseEqual(unbatched->getTradeSensitivityValues(t),
+                                 batched->getTradeSensitivityValues(b)))
+            << "risk moved for " << name;
+    }
+    EXPECT_EQ(bitsOf(unbatched->getPriceByScope(s1)),
+              bitsOf(batched->getPriceByScope(s2)));
+}
+
+//! A batch left half full is still real trades. calculate() must close it, or
+//! it would price a book quietly missing its most recent adds.
+TEST(IncrementalBatching, CalculateFlushesAPartialBatch) {
+    ScopeId scope;
+    auto w = dripWorker(7, 10, scope);      // 7 < 10, so nothing recorded yet
+
+    EXPECT_EQ(w->pendingTradeCount(), 7u);
+    EXPECT_EQ(w->getKernels().size(), 0u);
+
+    CalculateOptions opts;
+    opts.tradeLevel = true;
+    w->calculate(opts);
+
+    EXPECT_EQ(w->pendingTradeCount(), 0u);
+    EXPECT_EQ(w->getKernels().size(), 1u);
+    EXPECT_EQ(w->totalTradeCount(), 7u);
+}
+
+//! One kernel carries ONE scope list, so a scope change has to close the batch.
+//! Getting this wrong files trades under the wrong scope, which is silent.
+TEST(IncrementalBatching, ScopeChangeClosesTheBatch) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    w->setTradeBatchSize(10);
+    ScopeId deskA = w->registerAggregationScope("A");
+    ScopeId deskB = w->registerAggregationScope("B");
+
+    w->addTrades("A1:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {deskA});
+    w->addTrades("A2:Swap:110000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {deskA});
+    // Different scope: must flush A1+A2 rather than merge.
+    w->addTrades("B1:Swap:120000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {deskB});
+    w->flushPendingTrades();
+
+    EXPECT_EQ(w->getKernels().size(), 2u) << "A batch and B batch are separate kernels";
+    EXPECT_EQ(w->getTradesInScope(deskA).size(), 2u);
+    EXPECT_EQ(w->getTradesInScope(deskB).size(), 1u);
+}
+
+//! A BURST -- many trades in ONE call -- must still be split into batch-sized
+//! kernels. Kernel size enters per-trade risk quadratically (one reverse per
+//! trade over the whole kernel tape), so letting one call produce one fat
+//! kernel would silently make trade-level risk far more expensive.
+TEST(IncrementalBatching, ABurstIsSplitIntoBatchSizedKernels) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    w->setTradeBatchSize(10);
+    ScopeId scope = w->registerAggregationScope("DESK");
+
+    std::string burst;
+    for (size_t i = 0; i < 250; ++i) {
+        if (!burst.empty()) burst += ";";
+        burst += "B" + std::to_string(i) + ":Swap:" + std::to_string(100000 + i * 7) +
+                 ":0.05:USD-SOFR::15-Jan-2024:13-Jan-2029";
+    }
+    auto ids = w->addTrades(burst, {scope});           // ONE call, 250 trades
+
+    EXPECT_EQ(ids.size(), 250u) << "every trade registered by the closing call";
+    EXPECT_EQ(w->getKernels().size(), 25u) << "250 / 10 per kernel";
+    EXPECT_EQ(w->pendingTradeCount(), 0u);
+    for (const auto& k : w->getKernels())
+        EXPECT_LE(k->trade_outputs.size(), 10u) << "no kernel may exceed the batch";
+}
+
+//! A burst that is not a whole multiple leaves the remainder pending.
+TEST(IncrementalBatching, BurstRemainderStaysPending) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    w->setTradeBatchSize(10);
+    ScopeId scope = w->registerAggregationScope("DESK");
+
+    std::string burst;
+    for (size_t i = 0; i < 25; ++i) {
+        if (!burst.empty()) burst += ";";
+        burst += "R" + std::to_string(i) + ":Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029";
+    }
+    auto ids = w->addTrades(burst, {scope});
+
+    EXPECT_EQ(ids.size(), 20u)  << "two full kernels closed";
+    EXPECT_EQ(w->getKernels().size(), 2u);
+    EXPECT_EQ(w->pendingTradeCount(), 5u) << "remainder waits for more or a flush";
+
+    auto rest = w->flushPendingTrades();
+    EXPECT_EQ(rest.size(), 5u);
+    EXPECT_EQ(w->totalTradeCount(), 25u);
+}
+
+//! A report NOT requested this tick must not be readable from the last one.
+//! The dense tables are cleared by flag, and the flags must be cleared even for
+//! reports nobody asked for -- otherwise calculate(tradeLevel) -> market move
+//! -> calculate(!tradeLevel) -> getPrice() hands back the PRE-MOVE price.
+TEST(DenseResultStorage, StalePricesAreNotReadableAfterAPriceLessTick) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    ScopeId scope = w->registerAggregationScope("DESK");
+    auto ids = w->addTrades("T1:Swap:1000000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029",
+                            {scope});
+    ASSERT_EQ(ids.size(), 1u);
+
+    CalculateOptions on;  on.tradeLevel = true;
+    CalculateOptions off; off.tradeLevel = false;
+
+    w->calculate(on);
+    const double before = w->getPrice(ids[0]);
+
+    // A real market move, so a stale read is unambiguous.
+    auto mids = w->getMarketInputIds();
+    auto vals = w->getMarketData();
+    for (auto& v : vals) v *= 1.05;
+    w->updateMarketData(mids, vals);
+
+    w->calculate(off);
+    EXPECT_THROW((void)w->getPrice(ids[0]), std::runtime_error)
+        << "price from a tick that did not compute prices must not be readable "
+           "(was " << before << ")";
+}
+
+//! anyTradePrice_ must mean "a price was written", not "prices were requested".
+//! A scope filter matching no kernel writes nothing; claiming results then
+//! returns an all-zero book instead of refusing.
+TEST(DenseResultStorage, EmptyScopeFilterDoesNotFabricateZeroPrices) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    ScopeId used = w->registerAggregationScope("USED");
+    ScopeId empty = w->registerAggregationScope("EMPTY");
+    w->addTrades("T1:Swap:1000000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {used});
+
+    CalculateOptions o;
+    o.tradeLevel = true;
+    o.scopeIds = {empty};                 // no kernels behind it
+    w->calculate(o);
+
+    EXPECT_THROW((void)w->getPrices(), std::runtime_error)
+        << "no trade price was computed, so reading them must refuse";
+}
+
+//! size() counts deduped ids; takeFirst() walks arrival order. If a duplicate
+//! id inflated the order list they would disagree and a chunk could come back
+//! EMPTY -- which then recorded a zero-trade kernel that every later tick
+//! forwarded over.
+TEST(IncrementalBatching, DuplicateIdsInOneBurstDoNotYieldAnEmptyKernel) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    w->setTradeBatchSize(2);
+    ScopeId scope = w->registerAggregationScope("DESK");
+
+    w->addTrades("a:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029;"
+                 "b:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029;"
+                 "a:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029;"
+                 "a:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029;"
+                 "c:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029;"
+                 "d:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope});
+    w->flushPendingTrades();
+
+    EXPECT_EQ(w->totalTradeCount(), 4u) << "a, b, c, d -- duplicates collapse";
+    for (const auto& k : w->getKernels())
+        EXPECT_GT(k->trade_outputs.size(), 0u) << "no zero-trade kernel may be recorded";
+}
+
+//! addTradesWithIds must close the pending batch first: a batched trade is not
+//! in the registry yet, so the id-collision check cannot see it, and the later
+//! flush would silently drop one copy.
+TEST(IncrementalBatching, AddTradesWithIdsFlushesThePendingBatch) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    w->setTradeBatchSize(10);
+    ScopeId scope = w->registerAggregationScope("DESK");
+
+    auto pending = w->addTrades("T1:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029",
+                                {scope});
+    EXPECT_TRUE(pending.empty()) << "still filling";
+
+    auto withIds = w->addTradesWithIds(
+        "T2:Swap:200000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029",
+        {TradeId(7)}, {scope});
+
+    EXPECT_EQ(withIds.size(), 1u);
+    EXPECT_EQ(w->pendingTradeCount(), 0u) << "the pending batch was flushed";
+    EXPECT_EQ(w->totalTradeCount(), 2u)   << "T1 must not be lost";
+    EXPECT_NE(w->getTradeId("T1"), TradeId()) << "T1 must not be lost";
+    EXPECT_NE(w->getTradeId("T2"), TradeId());
+}
+
+//! COMMIT ON SUCCESS. A failed record must leave the pending batch intact,
+//! not consume it. The old order -- remove from pending, then record --
+//! destroyed the chunk on the way out with no way for the caller to learn
+//! which trades were lost.
+TEST(IncrementalBatching, AFailedRecordLeavesThePendingBatchIntact) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    w->setTradeBatchSize(2);
+    ScopeId scope = w->registerAggregationScope("DESK");
+
+    auto o = w->kernelRecorder().options();
+    o.failRecording = true;                       // every record() returns null
+    w->kernelRecorder().setOptions(o);
+
+    EXPECT_THROW(w->addTrades(
+        "F1:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029;"
+        "F2:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope}),
+        std::runtime_error);
+
+    EXPECT_EQ(w->pendingTradeCount(), 2u) << "the batch must survive the failure";
+    EXPECT_EQ(w->getKernels().size(), 0u) << "nothing may have been recorded";
+    EXPECT_EQ(w->totalTradeCount(), 0u);
+
+    // Recovery path 1: fix the cause and retry -- the same trades still record.
+    o.failRecording = false;
+    w->kernelRecorder().setOptions(o);
+    auto ids = w->flushPendingTrades();
+    EXPECT_EQ(ids.size(), 2u) << "the retained batch records once the fault clears";
+    EXPECT_EQ(w->totalTradeCount(), 2u);
+    EXPECT_EQ(w->pendingTradeCount(), 0u);
+}
+
+//! Recovery path 2: a trade that can NEVER record would otherwise be retried by
+//! every flush -- and calculate() flushes -- so one bad trade would throw on
+//! every tick forever. discardPendingTrades() is the way out, and it reports
+//! how many were given up rather than dropping them silently.
+TEST(IncrementalBatching, DiscardPendingTradesUnblocksAPoisonBatch) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    w->setTradeBatchSize(10);
+    ScopeId scope = w->registerAggregationScope("DESK");
+
+    auto o = w->kernelRecorder().options();
+    o.failRecording = true;
+    w->kernelRecorder().setOptions(o);
+    w->addTrades("P1:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope});
+    EXPECT_EQ(w->pendingTradeCount(), 1u);
+
+    CalculateOptions co; co.tradeLevel = true;
+    EXPECT_THROW(w->calculate(co), std::runtime_error)
+        << "calculate() flushes, so the poison surfaces on the tick";
+
+    EXPECT_EQ(w->discardPendingTrades(), 1u) << "reports what it gave up";
+    EXPECT_EQ(w->pendingTradeCount(), 0u);
+
+    // The worker is usable again.
+    o.failRecording = false;
+    w->kernelRecorder().setOptions(o);
+    auto ids = w->addTrades("G1:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029",
+                            {scope});
+    w->flushPendingTrades();
+    EXPECT_EQ(w->totalTradeCount(), 1u);
+    w->calculate(co);
+}
+
+//! KernelThreadPool, driven directly -- it is a standalone header and these
+//! paths cannot be reached through calculate() without corrupting a kernel.
+
+//! ONE failure keeps its original type, so a caller's typed catch still fires.
+TEST(KernelThreadPool, SingleFailureKeepsItsOriginalType) {
+    KernelThreadPool pool(4);
+    EXPECT_THROW(
+        pool.run(16, [](size_t i) { if (i == 7) throw std::domain_error("only me"); }),
+        std::domain_error);
+}
+
+//! THE ONE THAT MATTERS. With the try/catch outside the item loop, a throwing
+//! worker abandoned the loop -- so items were left UNEXECUTED (kernels silently
+//! not priced) and at most one failure per worker survived, capping the
+//! reported count at the thread count rather than the truth.
+TEST(KernelThreadPool, AFailingItemDoesNotStopTheOthersFromRunning) {
+    for (size_t width : {size_t(1), size_t(2), size_t(4), size_t(8)}) {
+        KernelThreadPool pool(width);
+        std::vector<std::atomic<int>> ran(200);
+        for (auto& r : ran) r = 0;
+        std::string what;
+        try {
+            pool.run(200, [&](size_t i) {
+                ++ran[i];
+                if (i == 3 || i == 90 || i == 150)
+                    throw std::runtime_error("kernel-" + std::to_string(i));
+            });
+            FAIL() << "expected a throw at width " << width;
+        } catch (const std::exception& e) { what = e.what(); }
+
+        for (size_t i = 0; i < 200; ++i)
+            EXPECT_EQ(ran[i].load(), 1)
+                << "item " << i << " not executed exactly once at width " << width;
+
+        // All three failures reported, and the count is the truth -- not the
+        // worker count.
+        EXPECT_NE(what.find("3 of 200 work items threw"), std::string::npos)
+            << "width " << width << ": " << what;
+        for (int bad : {3, 90, 150})
+            EXPECT_NE(what.find("item " + std::to_string(bad) + ":"), std::string::npos)
+                << "width " << width << " missing item " << bad << ": " << what;
+    }
+}
+
+//! The message must be stable run to run. Slot-indexed reporting came out in
+//! scheduling order, so two reports of the same failure did not diff.
+TEST(KernelThreadPool, FailureReportIsDeterministic) {
+    KernelThreadPool pool(8);
+    std::string first;
+    for (int rep = 0; rep < 50; ++rep) {
+        try {
+            pool.run(200, [](size_t i) {
+                if (i == 3 || i == 90 || i == 150)
+                    throw std::runtime_error("kernel-" + std::to_string(i));
+            });
+            FAIL();
+        } catch (const std::exception& e) {
+            if (rep == 0) first = e.what();
+            else EXPECT_EQ(first, std::string(e.what())) << "report order moved";
+        }
+    }
+}
+
+//! Failure behaviour must not depend on the thread count -- this engine
+//! promises results independent of it, and the error channel should match.
+TEST(KernelThreadPool, FailureBehaviourIsIndependentOfWidth) {
+    std::string ref;
+    for (size_t width : {size_t(1), size_t(2), size_t(4), size_t(16)}) {
+        KernelThreadPool pool(width);
+        try {
+            pool.run(64, [](size_t i) {
+                if (i % 10 == 0) throw std::runtime_error("k" + std::to_string(i));
+            });
+            FAIL() << "width " << width;
+        } catch (const std::exception& e) {
+            if (ref.empty()) ref = e.what();
+            else EXPECT_EQ(ref, std::string(e.what()))
+                << "width " << width << " reported differently";
+        }
+    }
+}
+
+TEST(KernelThreadPool, ErrorsDoNotLeakIntoTheNextRun) {
+    KernelThreadPool pool(4);
+    EXPECT_THROW(pool.run(8, [](size_t) { throw std::runtime_error("boom"); }),
+                 std::runtime_error);
+    std::atomic<int> ran{0};
+    EXPECT_NO_THROW(pool.run(8, [&](size_t) { ++ran; }));
+    EXPECT_EQ(ran.load(), 8);
+}
+
+//! Fewer items than workers: idle workers must park rather than wedge, and
+//! every item must still run exactly once.
+TEST(KernelThreadPool, FewerItemsThanWorkersStillRunsEachItemOnce) {
+    KernelThreadPool pool(8);
+    for (size_t nItems : {size_t(1), size_t(2), size_t(3), size_t(7)}) {
+        std::vector<std::atomic<int>> hits(nItems);
+        for (auto& h : hits) h = 0;
+        pool.run(nItems, [&](size_t i) { ++hits[i]; });
+        for (size_t i = 0; i < nItems; ++i)
+            EXPECT_EQ(hits[i].load(), 1) << "item " << i << " of " << nItems;
+    }
+}
+
+//! A repeated scope id must not be counted twice. It doubled the scope
+//! SENSITIVITIES while leaving getPriceByScope alone (assignment vs +=), so the
+//! two disagreed for the same tick -- and the threaded merge folded each
+//! occurrence's run separately while the serial path built one chain, breaking
+//! bitwise equality for NON-ADJACENT duplicates.
+TEST(ScopeFilter, DuplicateScopeIdIsNotCountedTwice) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    ScopeId s = w->registerAggregationScope("S");
+    for (int i = 0; i < 12; ++i)
+        w->addTrades("T" + std::to_string(i) + ":Swap:" +
+                     std::to_string(100000 + i * 7) +
+                     ":0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {s});
+
+    CalculateOptions once;  once.computeRisk = true;  once.scopeIds = {s};
+    CalculateOptions twice; twice.computeRisk = true; twice.scopeIds = {s, s};
+
+    w->calculate(once);
+    const std::vector<double> ref = w->getScopeSensitivityValues(s);
+    const double refPrice = w->getPriceByScope(s);
+
+    w->calculate(twice);
+    EXPECT_TRUE(bitwiseEqual(ref, w->getScopeSensitivityValues(s)))
+        << "a repeated scope id changed the sensitivities";
+    EXPECT_EQ(bitsOf(refPrice), bitsOf(w->getPriceByScope(s)));
+}
+
+//! Non-adjacent duplicates are the case that also broke bitwise-vs-serial.
+TEST(ScopeFilter, RepeatedScopesStayBitwiseIdenticalAcrossThreadCounts) {
+    ScopeId all, evens, odds;
+    auto w = makeMtRiskWorker(all, evens, odds, 31, 3);
+
+    CalculateOptions o;
+    o.computeRisk = true;
+    o.scopeIds = {all, evens, all, odds, evens};   // non-adjacent repeats
+
+    w->setRiskThreadCount(1);
+    w->calculate(o);
+    const std::vector<double> serial = riskSnapshot(*w, false);
+    ASSERT_FALSE(serial.empty());
+    for (size_t th : {2u, 4u, 8u, 16u}) {
+        w->setRiskThreadCount(th);
+        w->calculate(o);
+        EXPECT_TRUE(bitwiseEqual(serial, riskSnapshot(*w, false)))
+            << "risk moved at " << th << " threads with repeated scope ids";
+    }
+    w->setRiskThreadCount(1);
+}
+
+//! A payload addTrades REJECTS must leave nothing behind. appendParse mutated
+//! the pending batch in place, so trades before a malformed field stayed
+//! pending and calculate() then priced them -- after the caller was told the
+//! call failed.
+TEST(IncrementalBatching, ARejectedPayloadCommitsNothing) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    w->setTradeBatchSize(10);
+    ScopeId scope = w->registerAggregationScope("DESK");
+
+    // 'B' has a non-numeric notional: the parser throws partway through.
+    EXPECT_ANY_THROW(w->addTrades(
+        "A:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029;"
+        "B:Swap:NOT_A_NUMBER:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029;"
+        "C:Swap:300000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope}));
+
+    EXPECT_EQ(w->pendingTradeCount(), 0u)
+        << "a rejected payload left trades pending";
+    CalculateOptions o; o.tradeLevel = true;
+    EXPECT_THROW(w->calculate(o), std::runtime_error);   // no kernels at all
+    EXPECT_EQ(w->totalTradeCount(), 0u)
+        << "a rejected payload got priced anyway";
+}
+
+//! The ids come back on the call that CLOSES the batch, not before.
+TEST(IncrementalBatching, IdsArriveWhenTheBatchCloses) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    w->setTradeBatchSize(3);
+    ScopeId scope = w->registerAggregationScope("DESK");
+
+    auto a = w->addTrades("X1:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope});
+    auto b = w->addTrades("X2:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope});
+    EXPECT_TRUE(a.empty()) << "still filling";
+    EXPECT_TRUE(b.empty()) << "still filling";
+
+    auto c = w->addTrades("X3:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope});
+    EXPECT_EQ(c.size(), 3u) << "the closing call returns the whole batch";
+    EXPECT_EQ(w->getKernels().size(), 1u);
+}
+
+TEST(MultiThreadedRisk, ScopeOnlyAndTradeOnlyAgreeWithSerial) {
+    ScopeId all, evens, odds;
+    auto w = makeMtRiskWorker(all, evens, odds, 23, 5);
+
+    // Scope risk alone: the path with the shared accumulator and no per-trade
+    // maps, so a broken merge shows up here and nowhere else.
+    CalculateOptions scopeOnly;
+    scopeOnly.computeRisk = true;
+    w->calculate(scopeOnly);
+    const std::vector<double> serialScope = riskSnapshot(*w, false);
+
+    w->setRiskThreadCount(8);
+    w->calculate(scopeOnly);
+    EXPECT_TRUE(bitwiseEqual(serialScope, riskSnapshot(*w, false)));
+
+    // Trade risk alone: no scope reverse runs at all, so this also checks that
+    // the per-trade loop does not depend on the scope loop having primed
+    // anything on the kernel.
+    w->setRiskThreadCount(1);
+    CalculateOptions tradeOnly;
+    tradeOnly.tradeLevelRisk = true;
+    w->calculate(tradeOnly);
+    std::vector<double> serialTrade;
+    for (TradeId t : w->getAllTradeIds()) {
+        auto v = w->getTradeSensitivityValues(t);
+        serialTrade.insert(serialTrade.end(), v.begin(), v.end());
+    }
+
+    w->setRiskThreadCount(8);
+    w->calculate(tradeOnly);
+    std::vector<double> mtTrade;
+    for (TradeId t : w->getAllTradeIds()) {
+        auto v = w->getTradeSensitivityValues(t);
+        mtTrade.insert(mtTrade.end(), v.begin(), v.end());
+    }
+    EXPECT_TRUE(bitwiseEqual(serialTrade, mtTrade));
+}
+
+TEST(MultiThreadedRisk, CancelledTradesAndScopeFilterSurviveThreading) {
+    ScopeId all, evens, odds;
+    auto w = makeMtRiskWorker(all, evens, odds, 17, 3);
+
+    // Cancelling zeroes the weight, which is what makes a trade drop out of
+    // the risk set. That decision is taken in the SERIAL prepass -- if it ever
+    // moved into the parallel body it would be inserting into
+    // tradesWithRisk_ from several threads at once.
+    auto ids = w->getAllTradeIds();
+    std::vector<TradeId> cancel{ids[1], ids[4], ids[9], ids[30]};
+    w->cancelTrades(cancel);
+
+    CalculateOptions opts;
+    opts.computeRisk = true;
+    opts.tradeLevelRisk = true;
+    opts.scopeIds = {evens};       // only half the kernels run
+    w->calculate(opts);
+
+    std::vector<double> serial;
+    for (TradeId t : w->getTradesInScope(evens)) {
+        if (w->isTradeCancelled(t)) continue;
+        auto v = w->getTradeSensitivityValues(t);
+        serial.insert(serial.end(), v.begin(), v.end());
+    }
+    auto sv = w->getScopeSensitivityValues(evens);
+    serial.insert(serial.end(), sv.begin(), sv.end());
+    ASSERT_FALSE(serial.empty());
+
+    for (TradeId t : cancel) {
+        EXPECT_THROW(w->getTradeSensitivityValues(t), std::runtime_error)
+            << "a cancelled trade must not appear in the risk set";
+    }
+
+    w->setRiskThreadCount(8);
+    w->calculate(opts);
+    std::vector<double> mt;
+    for (TradeId t : w->getTradesInScope(evens)) {
+        if (w->isTradeCancelled(t)) continue;
+        auto v = w->getTradeSensitivityValues(t);
+        mt.insert(mt.end(), v.begin(), v.end());
+    }
+    auto mv = w->getScopeSensitivityValues(evens);
+    mt.insert(mt.end(), mv.begin(), mv.end());
+    EXPECT_TRUE(bitwiseEqual(serial, mt));
+
+    for (TradeId t : cancel) {
+        EXPECT_THROW(w->getTradeSensitivityValues(t), std::runtime_error);
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Round-3 review: registration atomicity, and failure semantics at width 1
+// ═══════════════════════════════════════════════════════════════════════
+
+//! Strict mode rejects a kernel whose market inputs were never pre-registered.
+//! Registration must then leave NOTHING behind: it mutates the trade registry,
+//! the scope registry, kernelToTrades_ and the result storage BEFORE it
+//! consolidates inputs, so a throw used to leave trades registered against a
+//! kernel index that no kernel ever claimed. Because kernels_.push_back is the
+//! last step, the NEXT kernel takes that index and the ghosts alias its
+//! outputs -- measured as a doubled scope price, and as an out-of-bounds read
+//! for any ghost whose outputIndex exceeds the real kernel's output count.
+TEST(RegistrationAtomicity, ARejectedKernelLeavesNoGhostTrades) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    ScopeId scope = w->registerAggregationScope("DESK");
+
+    w->setAllowUnregisteredMarketInputs(false);   // nothing is pre-registered
+
+    EXPECT_THROW(w->addTrades(
+        "A:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029;"
+        "B:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029;"
+        "C:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope}),
+        std::runtime_error);
+
+    EXPECT_EQ(w->totalTradeCount(), 0u) << "no trade may survive a rejected kernel";
+    EXPECT_EQ(w->getKernels().size(), 0u);
+    EXPECT_EQ(w->getTradesInScope(scope).size(), 0u);
+
+    // The next kernel takes index 0. With ghosts present it aliased their
+    // output slots, so the scope price came out an exact multiple of the truth.
+    w->setAllowUnregisteredMarketInputs(true);
+    auto ids = w->addTrades(
+        "D:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope});
+    ASSERT_EQ(ids.size(), 1u);
+
+    CalculateOptions opts;
+    opts.tradeLevel = true;
+    w->calculate(opts);
+
+    EXPECT_EQ(w->totalTradeCount(), 1u);
+    EXPECT_DOUBLE_EQ(w->getPriceByScope(scope), w->getPrice(ids[0]))
+        << "the scope total must be D alone, not D plus its own ghosts";
+}
+
+//! Direct consequence of the above, and the one that survives a "successful"
+//! retry: the ghosts hold the string ids, so re-recording the same trades hit
+//! the "already registered, skipping" branch, returned zero ids, and never
+//! populated tradeToSensitivityIds_. The trades then priced correctly while
+//! their sensitivities stayed unreachable for the life of the worker.
+TEST(RegistrationAtomicity, RetryAfterARejectedKernelReturnsTheIds) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    ScopeId scope = w->registerAggregationScope("DESK");
+
+    const std::string payload =
+        "A:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029;"
+        "B:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029";
+
+    w->setAllowUnregisteredMarketInputs(false);
+    EXPECT_THROW(w->addTrades(payload, {scope}), std::runtime_error);
+
+    w->setAllowUnregisteredMarketInputs(true);
+    auto ids = w->addTrades(payload, {scope});
+    ASSERT_EQ(ids.size(), 2u) << "the retry must register the trades it reports";
+
+    CalculateOptions opts;
+    opts.tradeLevel = true;
+    opts.tradeLevelRisk = true;
+    w->calculate(opts);
+    for (TradeId t : ids) {
+        EXPECT_NO_THROW(w->getSensitivityIdsForTrade(t))
+            << "a trade returned by addTrades must have reachable sensitivities";
+        EXPECT_GT(w->getTradeSensitivityValues(t).size(), 0u);
+    }
+}
+
+//! addTradesWithIds is the sibling path and had been left on the old ordering.
+TEST(RegistrationAtomicity, WithIdsIsAtomicToo) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    ScopeId scope = w->registerAggregationScope("DESK");
+
+    w->setAllowUnregisteredMarketInputs(false);
+    EXPECT_THROW(w->addTradesWithIds(
+        "A:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029",
+        {TradeId(7001)}, {scope}), std::runtime_error);
+
+    EXPECT_EQ(w->getKernels().size(), 0u) << "no orphan kernel for calculate() to forward over";
+    EXPECT_EQ(w->totalTradeCount(), 0u);
+
+    w->setAllowUnregisteredMarketInputs(true);
+    auto ids = w->addTradesWithIds(
+        "A:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029",
+        {TradeId(7001)}, {scope});
+    ASSERT_EQ(ids.size(), 1u);
+    EXPECT_EQ(ids[0].value, 7001u);
+}
+
+//! Ids repeated WITHIN one payload used to throw halfway through the
+//! registration loop, past the point of no return.
+TEST(RegistrationAtomicity, DuplicateUserIdsInOnePayloadAreRejectedUpFront) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    ScopeId scope = w->registerAggregationScope("DESK");
+
+    EXPECT_THROW(w->addTradesWithIds(
+        "A:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029;"
+        "B:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029",
+        {TradeId(9001), TradeId(9001)}, {scope}), std::runtime_error);
+
+    EXPECT_EQ(w->totalTradeCount(), 0u);
+    EXPECT_EQ(w->getKernels().size(), 0u);
+}
+
+//! KernelThreadPool guarantees every item runs and every failure is reported.
+//! The engine bypassed the pool entirely at width 1 -- the DEFAULT -- with a
+//! bare loop, so the first throw skipped every later kernel and only one of
+//! several failures was ever seen. Driving the pool directly, as the existing
+//! width tests do, cannot catch that; this exercises the engine's own helper.
+TEST(KernelThreadPool, SerialHelperRunsEveryItemAndReportsAll) {
+    std::vector<int> ran(6, 0);
+    auto body = [&](size_t i) {
+        ran[i] = 1;
+        if (i == 1 || i == 3) throw std::runtime_error("k" + std::to_string(i));
+    };
+
+    std::string msg;
+    try {
+        aadc_liverisk::KernelThreadPool::runSerial(6, body);
+        FAIL() << "expected a throw";
+    } catch (const std::exception& e) {
+        msg = e.what();
+    }
+
+    for (size_t i = 0; i < ran.size(); ++i)
+        EXPECT_EQ(ran[i], 1) << "item " << i << " was never executed";
+    EXPECT_NE(msg.find("2 of 6"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("item 1: k1"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("item 3: k3"), std::string::npos) << msg;
+}
+
+//! One failure keeps its original type on the serial path too, so a caller's
+//! typed catch does not start firing or stop firing with the thread count.
+TEST(KernelThreadPool, SerialHelperKeepsASingleFailuresType) {
+    auto body = [](size_t i) { if (i == 2) throw std::out_of_range("only me"); };
+    EXPECT_THROW(aadc_liverisk::KernelThreadPool::runSerial(5, body), std::out_of_range);
+}
+
+//! storeResults built its own undeduplicated target-scope list, so a repeated
+//! scope id pushed the cashflow aggregates once per occurrence -- breaking the
+//! once-per-pack contract SchemaPushedOncePerPackNotPerTick pins.
+TEST(ScopeFilter, DuplicateScopeIdDoesNotDoubleTheStoredAggregates) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    auto o = w->kernelRecorder().options();
+    o.recordCashflows = true;                 // RECORD-TIME switch, before addTrades
+    w->kernelRecorder().setOptions(o);
+    ScopeId scope = w->registerAggregationScope("DESK");
+    w->addTrades("A:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope});
+
+    auto storage = std::make_shared<InMemoryResultStorage>();
+    w->setResultStorage(storage);
+
+    CalculateOptions once;
+    once.tradeLevel = true;
+    once.scopeIds = {scope};
+    once.cashflowDetail = CashflowDetail::ScopeOnly;
+    once.storeCashflows = true;
+    w->calculate(once);
+    const size_t single = storage->aggregatePushCount();
+
+    auto twice = once;
+    twice.scopeIds = {scope, scope};
+    w->calculate(twice);
+    EXPECT_EQ(storage->aggregatePushCount() - single, single)
+        << "a repeated scope id must not push its aggregates twice";
+}
+
+//! Through calculate(), not through the pool. At width 1 -- the DEFAULT --
+//! parallelOverKernels used a bare loop, so the first bad kernel abandoned the
+//! phase and every LATER kernel was silently not priced. The pool's own width
+//! tests could not see this: they construct KernelThreadPool directly, which
+//! is the one call path the engine skips.
+TEST(KernelThreadPool, ABadKernelDoesNotStopTheLaterOnesThroughCalculate) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    w->setTradeBatchSize(1);                  // one trade per kernel
+    ScopeId scope = w->registerAggregationScope("DESK");
+    for (int i = 0; i < 5; ++i) {
+        w->addTrades("T" + std::to_string(i) +
+                     ":Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope});
+    }
+    ASSERT_EQ(w->getKernels().size(), 5u);
+
+    // Kernels 1 and 3 fail; 0, 2 and 4 must still run, and BOTH failures must
+    // be reported. A bare loop gives one failure and two survivors.
+    w->getKernels()[1]->setReplayFault(true);
+    w->getKernels()[3]->setReplayFault(true);
+
+    CalculateOptions opts;
+    opts.tradeLevel = true;
+    w->setRiskThreadCount(1);
+
+    std::string msg;
+    try {
+        w->calculate(opts);
+        FAIL() << "expected a throw";
+    } catch (const std::exception& e) {
+        msg = e.what();
+    }
+    EXPECT_NE(msg.find("2 of 5"), std::string::npos)
+        << "both failures must survive at width 1; got: " << msg;
+}
+
+//! Same shape for the scope-risk phase: the VALIDITY flag used to be set in the
+//! prepass, before any reverse had run, so a caller who catches the failure
+//! passed the scopesWithRisk_ gate and read an all-zero vector as a real
+//! answer. There is no second per-scope flag to refuse on, so the gate itself
+//! has to move.
+TEST(MultiThreadedRisk, AFailedScopeReverseDoesNotPublishZeroSensitivities) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    w->setTradeBatchSize(1);
+    ScopeId scope = w->registerAggregationScope("DESK");
+    for (int i = 0; i < 3; ++i) {
+        w->addTrades("T" + std::to_string(i) +
+                     ":Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope});
+    }
+    for (auto& k : w->getKernels()) k->setReverseFault(true);   // forward still works
+
+    CalculateOptions opts;
+    opts.tradeLevel = true;
+    opts.computeRisk = true;
+    w->setRiskThreadCount(1);
+    EXPECT_THROW(w->calculate(opts), std::exception);
+
+    EXPECT_THROW(w->getScopeSensitivityValues(scope), std::runtime_error)
+        << "sensitivities that were never computed must not read back as valid";
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Compiled backends. Nothing covered this in C++ -- the compile path was
+// only ever driven from Python/ORE -- which is why a hardcoded backend id
+// could reach a release. aadc-ng #659: the backend id and its dispatch tag
+// are a PAIR, and hardcoding the x86 id installs ZERO segments on aarch64,
+// silently, with the interpreter quietly answering instead.
+// ═══════════════════════════════════════════════════════════════════════
+
+//! A sealed kernel must actually get compiled code, not silently stay
+//! interpreted. Segment counts are the only observable that distinguishes
+//! "compiled" from "compile() returned success and installed nothing".
+TEST(CompiledBackend, SealingAKernelInstallsRealSegments) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    w->setTradeBatchSize(2);
+    w->setCompileSealedKernels(true);
+    ScopeId scope = w->registerAggregationScope("DESK");
+
+    w->addTrades("A:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029;"
+                 "B:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope});
+
+    EXPECT_EQ(w->compiledKernelCount(), 1u) << "a full batch must seal and compile";
+    EXPECT_GT(w->compiledForwardSegments(), 0u)
+        << "compile() reported success but installed no forward segments -- "
+           "on a host whose JIT backend id was chosen wrongly this is exactly "
+           "what a silent fallback looks like";
+    EXPECT_GT(w->compiledReverseSegments(), 0u)
+        << "no reverse segments installed";
+}
+
+//! Compiled and interpreted must agree BITWISE. A backend that computes
+//! almost the same answer is a worse failure than one that installs nothing,
+//! because nothing reports it.
+TEST(CompiledBackend, CompiledResultsAreBitwiseIdenticalToInterpreted) {
+    const std::string book =
+        "A:Swap:1000000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029;"
+        "B:FxFwd:500000:1.08:USD-SOFR:EURUSD:15-Jan-2024:14-Jan-2025;"
+        "C:Bond:2000000:0.04:USD-SOFR::15-Jan-2024:13-Jan-2029;"
+        "D:Swap:750000:0.03:USD-SOFR::15-Jan-2024:13-Jan-2029";
+
+    auto run = [&](bool compile) {
+        auto config = std::make_shared<MockConfig>();
+        config->build();
+        auto w = std::make_unique<AADCMockPricingWorker>(config);
+        w->setTradeBatchSize(4);
+        w->setCompileSealedKernels(compile);
+        ScopeId scope = w->registerAggregationScope("DESK");
+        auto ids = w->addTrades(book, {scope});
+
+        CalculateOptions opts;
+        opts.tradeLevel = true;
+        opts.computeRisk = true;
+        opts.tradeLevelRisk = true;
+        w->calculate(opts);
+
+        std::vector<double> out;
+        for (TradeId t : ids) {
+            out.push_back(w->getPrice(t));
+            auto v = w->getTradeSensitivityValues(t);
+            out.insert(out.end(), v.begin(), v.end());
+        }
+        auto sv = w->getScopeSensitivityValues(scope);
+        out.insert(out.end(), sv.begin(), sv.end());
+        out.push_back(w->getPriceByScope(scope));
+        if (compile) EXPECT_GT(w->compiledForwardSegments(), 0u);
+        return out;
+    };
+
+    const auto interpreted = run(false);
+    const auto compiled    = run(true);
+    ASSERT_EQ(interpreted.size(), compiled.size());
+    EXPECT_TRUE(bitwiseEqual(interpreted, compiled))
+        << "compiled backend disagrees with the interpreter";
+}
+
+//! The backend is RESOLVED, never hardcoded. -1 means "ask the SDK for the
+//! host-native scalar JIT"; that is the default and it must stay the default,
+//! because the id that is right on x86 installs nothing on aarch64.
+TEST(CompiledBackend, DefaultBackendIsHostResolvedNotHardcoded) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    EXPECT_LT(w->compileBackend(), 0)
+        << "default compile backend must be host-resolved (negative), not a "
+           "literal backend id (aadc-ng #659)";
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Round-4 review: the pre-validation was not exhaustive, and the
+// registration-side scope list was never deduplicated.
+// ═══════════════════════════════════════════════════════════════════════
+
+//! SensitivityRegistry carries its OWN strict-mode gate, independent of
+//! MarketInputRegistry's. A pre-check that consulted only the latter left this
+//! throw live at the far end of consolidateMarketInputsFromKernel -- past the
+//! point where the trade/scope registries have already been written. Needs no
+//! ResultStorage to reach.
+TEST(RegistrationAtomicity, SensitivityStrictModeLeavesNoGhosts) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    ScopeId scope = w->registerAggregationScope("DESK");
+
+    // Registering ANY sensitivity by id turns on strict mode for the registry.
+    w->registerSensitivityWithId("NOT-A-REAL-INPUT", SensitivityId(1001));
+
+    EXPECT_THROW(w->addTrades(
+        "G0:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029;"
+        "G1:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029;"
+        "G2:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope}),
+        std::runtime_error);
+
+    EXPECT_EQ(w->getKernels().size(), 0u);
+    EXPECT_EQ(w->totalTradeCount(), 0u) << "ghost trades survived a rejected kernel";
+    EXPECT_EQ(w->getTradesInScope(scope).size(), 0u);
+
+    // Documented recovery: fix the cause, retry. The next kernel takes index 0;
+    // with ghosts present it aliased their output slots.
+    w->setAllowUnregisteredSensitivities(true);
+    auto ids = w->addTrades(
+        "GOOD:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {scope});
+    ASSERT_EQ(ids.size(), 1u);
+
+    CalculateOptions opts;
+    opts.tradeLevel = true;
+    w->calculate(opts);
+    EXPECT_DOUBLE_EQ(w->getPriceByScope(scope), w->getPrice(ids[0]))
+        << "scope total must be the one real trade, not a multiple of it";
+}
+
+//! resolveTargetScopes deduplicates what calculate() is ASKED for. This is the
+//! other list: what a trade is FILED under at registration. Registering with
+//! {S,S} filed the trade twice, doubling scope NPV while sensitivities stayed
+//! single-counted -- price and risk disagreeing on the same tick.
+TEST(ScopeFilter, DuplicateScopeAtRegistrationIsNotCountedTwice) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    ScopeId s = w->registerAggregationScope("DESK");
+
+    auto ids = w->addTrades(
+        "T1:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {s, s});
+    ASSERT_EQ(ids.size(), 1u);
+    EXPECT_EQ(w->getTradesInScope(s).size(), 1u) << "filed under the same scope twice";
+
+    CalculateOptions opts;
+    opts.tradeLevel = true;
+    w->calculate(opts);
+    EXPECT_DOUBLE_EQ(w->getPriceByScope(s), w->getPrice(ids[0]));
+}
+
+//! The immediate path of addTrades did not flush the pending batch, so a trade
+//! still queued under its ORIGINAL scope was re-registered here and then
+//! dropped by the later flush, which also pushed an empty kernel.
+TEST(IncrementalBatching, ImmediatePathFlushesThePendingBatch) {
+    auto config = std::make_shared<MockConfig>();
+    config->build();
+    auto w = std::make_unique<AADCMockPricingWorker>(config);
+    ScopeId s1 = w->registerAggregationScope("DESK1");
+    ScopeId s2 = w->registerAggregationScope("DESK2");
+
+    w->setTradeBatchSize(5);
+    w->addTrades("T1:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {s1});
+    ASSERT_EQ(w->pendingTradeCount(), 1u);
+
+    w->setTradeBatchSize(1);            // immediate path from here on
+    w->addTrades("T2:Swap:100000:0.05:USD-SOFR::15-Jan-2024:13-Jan-2029", {s2});
+
+    EXPECT_EQ(w->pendingTradeCount(), 0u) << "the pending batch must be flushed first";
+    EXPECT_EQ(w->getTradesInScope(s1).size(), 1u) << "T1 lost its original scope filing";
+    EXPECT_EQ(w->totalTradeCount(), 2u);
+    for (const auto& k : w->getKernels())
+        EXPECT_GT(k->trade_outputs.size(), 0u) << "an empty kernel is replayed every tick";
 }

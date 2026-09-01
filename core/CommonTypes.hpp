@@ -150,6 +150,13 @@ struct TradeInfo {
     double weight = 1.0;               //!< Weight for portfolio aggregation
     bool cancelled = false;            //!< Whether trade is cancelled
     std::vector<ScopeId> scopeIds;     //!< Scopes this trade belongs to (frozen at add time)
+
+    //! Dense 0-based index, assigned in registration order.
+    /*! TradeId is NOT dense -- addTradesWithIds() takes caller-chosen values --
+        so anything wanting an array slot per trade needs this instead. Trades
+        are never erased (cancelling sets weight 0), so a slot is stable for the
+        life of the worker. */
+    size_t denseSlot = 0;
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -271,6 +278,15 @@ enum class CashflowDetail : uint8_t {
     None      = 0,
     ScopeOnly = 1,
     PerFlow   = 2
+};
+
+//! Outcome of sealing a kernel with compiled code.
+/*! A backend that cannot compile returns compiled=false and zero counts; that
+    is a capability answer, not an error -- the tape then replays interpreted. */
+struct CompileStats {
+    bool     compiled = false;
+    uint64_t forward_kernels = 0;
+    uint64_t reverse_kernels = 0;
 };
 
 //! What a backend supplies, so a consumer discovers rather than infers.

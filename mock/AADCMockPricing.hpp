@@ -154,6 +154,9 @@ struct AADCMockKernel {
 
     std::vector<std::pair<std::string, double>> trade_outputs;
     std::vector<double> trade_weights;
+    bool compiled_ = false;
+    bool replayFault_ = false;   //!< see setReplayFault
+    bool reverseFault_ = false;  //!< see setReverseFault
 
     // ── Cashflow report ──────────────────────────────────────────────────
     // Flow amounts are marked as AADC OUTPUTS, so every market tick refreshes
@@ -255,7 +258,74 @@ struct AADCMockKernel {
     }
 
     //! Run AADC forward pass and return weighted NPVs
+    //! Install compiled kernels on this (stopped) tape. Idempotent.
+    /*! SEALING. A kernel is immutable once recorded, so a FULL batch is the
+        natural point to compile: it will never grow. A partial batch flushed
+        early is left interpreted -- the tail of a live feed is re-recorded far
+        more often than it is replayed, and compilation is not free.
+
+        BACKEND CHOICE MATTERS ENORMOUSLY. compile()'s own default is
+        CAADNG_Backend_CScalarF64, which emits C and shells out to cc/as +
+        dlopen per segment -- measured ~14 trades/s, i.e. ~30 hours for a 1.5M
+        book, against ~0.5 ms/kernel for the JIT.
+
+        But DO NOT hardcode a JIT id (aadc-ng #659): the scalar JIT ids are
+        arch-paired, and the wrong one is not symmetric -- 16 on aarch64
+        installs ZERO segments and says nothing. hostScalarJitBackend() returns
+        the id native to the RUNNING host (x86-64+AVX2 -> BinX64ScalarF64,
+        aarch64 -> BinArm64ScalarF64, anything else INCLUDING pre-AVX2 x86-64
+        -> CScalarF64), and every value it can return dispatches on the
+        ScalarF64 workspace this worker already uses.
+
+        A negative `backend` means "ask the host"; that is the default. */
+    CompileStats compileKernel(int backend = -1) {
+        CompileStats s;
+        if (!aadcFunc) return s;
+#ifdef AADCNG_HAS_HOST_JIT_BACKEND
+        const CAADNG_CompileBackend host = aadcNG::hostScalarJitBackend();
+#else
+        // SDK predates aadc-ng#659. Fall back to the portable C backend: always
+        // present, always correct, merely slower to install. NOT to a hardcoded
+        // JIT id -- those are arch-paired and the wrong one installs zero
+        // segments silently.
+        const CAADNG_CompileBackend host = CAADNG_Backend_CScalarF64;
+#endif
+        const CAADNG_CompileBackend be =
+            backend < 0 ? host : static_cast<CAADNG_CompileBackend>(backend);
+        auto r = aadcFunc->compile(be);
+        s.forward_kernels = r.forward_kernels;
+        s.reverse_kernels = r.reverse_kernels;
+        // CONTRACT (CommonTypes.hpp): compiled=false when nothing was
+        // installed. compile() returns {0,0} without throwing for a tape that
+        // is not stopped, an unsupported backend id, or a wrong-arch JIT --
+        // reporting success there would show N kernels "compiled" with zero
+        // segments behind them.
+        s.compiled = (r.forward_kernels + r.reverse_kernels) > 0;
+        compiled_ = s.compiled;
+        return s;
+    }
+
+    bool isCompiled() const { return compiled_; }
+
+    //! TEST HOOK: make this kernel's replay throw.
+    /*! There is no other way to reach the engine's failure paths. Recording can
+        be failed through Options::failRecording, but every guarantee about what
+        calculate() does when a KERNEL goes bad -- items after it still running,
+        every failure reported, validity flags not set for results that were
+        never produced -- was only ever testable by driving KernelThreadPool
+        directly, which is precisely the call path the engine does NOT take at
+        width 1. Off by default; nothing in production sets it. */
+    void setReplayFault(bool fail) { replayFault_ = fail; }
+
+    //! Fail the REVERSE pass only, leaving the forward pass working.
+    /*! Separate from setReplayFault because a kernel that cannot even price
+        throws in the forward phase, long before calculate() reaches the risk
+        phases -- so the forward hook alone cannot reach the code that decides
+        whether sensitivities are publishable. */
+    void setReverseFault(bool fail) { reverseFault_ = fail; }
+
     std::vector<double> runForward() {
+        if (replayFault_) throw std::runtime_error("mock replay fault");
         aadcFunc->forward(*workspace);
 
         std::vector<double> results;
@@ -284,6 +354,7 @@ struct AADCMockKernel {
 
     //! Run AADC reverse pass with explicit output seeds (for scope-level sensitivities)
     void runReverse(const std::vector<double>& outputSeeds) {
+        if (replayFault_ || reverseFault_) throw std::runtime_error("mock reverse fault");
         // NG port, two changes here:
         //  1. Seeding an output whose bank has no adjoint plane (a passive
         //     c-ref) means writing through a nullptr from diffp(). Skip it —
@@ -352,7 +423,33 @@ public:
     void parse(const std::string& data) {
         trades_.clear();
         tradeOrder_.clear();
+        appendParse(data);
+    }
 
+    //! Parse and ADD to the trades already held, instead of replacing them.
+    /*! The batching path in AADCPricingWorkerT accumulates several add_trades
+        calls into one kernel, and it cannot concatenate the raw payloads itself
+        -- the format is the backend's (';'-separated here, XML for ORE). So the
+        parser owns the merge. Required of any PortfolioParserT used with a
+        trade batch size above 1. */
+    void appendParse(const std::string& data) {
+        // Parse into a SCRATCH parser and merge only if the whole payload
+        // parsed. Mutating in place left the trades before a malformed field
+        // sitting in the pending batch after addTrades had told the caller the
+        // call failed -- and calculate() then flushed and priced them. The
+        // immediate path never had this window: it parses into a local.
+        AADCMockPortfolioParser scratch(nullptr);
+        scratch.appendParseInPlace(data);
+        for (const std::string& id : scratch.tradeOrder_) {
+            if (trades_.find(id) == trades_.end()) tradeOrder_.push_back(id);
+            trades_[id] = scratch.trades_[id];
+        }
+        hasParsed_ = !trades_.empty();
+    }
+
+    //! Parse and add IN PLACE, no rollback. Only appendParse() (which drives a
+    //! scratch instance) and parse() (which starts from empty) may call this.
+    void appendParseInPlace(const std::string& data) {
         std::istringstream ss(data);
         std::string token;
 
@@ -382,10 +479,47 @@ public:
             trade->startDate = startDateStr.empty() ? 0 : stringToExcelDate(startDateStr);
             trade->endDate = endDateStr.empty() ? 0 : stringToExcelDate(endDateStr);
 
+            // Duplicate id: overwrite in place and do NOT re-queue the order
+            // entry. Letting tradeOrder_ grow past trades_ makes size() (map,
+            // deduped) and takeFirst() (walks tradeOrder_) disagree, and a
+            // later chunk can then come back empty.
+            if (trades_.find(tradeId) == trades_.end()) tradeOrder_.push_back(tradeId);
             trades_[tradeId] = trade;
-            tradeOrder_.push_back(tradeId);
         }
 
+        hasParsed_ = !trades_.empty();
+    }
+
+    //! Copy the first `n` trades into a new parser, in arrival order.
+    /*! NON-DESTRUCTIVE on purpose. The batching drain records the chunk first
+        and only calls dropFirst() once recording SUCCEEDED, so a throw leaves
+        the pending batch exactly as it was. Removing first and rolling back on
+        failure would need a merge-back that must itself never fail; not
+        removing at all until success needs nothing.
+
+        Trades are shared, not deep-copied: the chunk and the pending parser
+        briefly hold the same Trade objects, which is safe because the caller
+        drops them from pending immediately on success and nothing else touches
+        pending in between. */
+    std::unique_ptr<AADCMockPortfolioParser> copyFirst(size_t n) const {
+        auto out = std::make_unique<AADCMockPortfolioParser>(nullptr);
+        if (n > tradeOrder_.size()) n = tradeOrder_.size();
+        for (size_t i = 0; i < n; ++i) {
+            auto it = trades_.find(tradeOrder_[i]);
+            if (it == trades_.end()) continue;
+            out->trades_[it->first] = it->second;
+            out->tradeOrder_.push_back(it->first);
+        }
+        out->hasParsed_ = !out->trades_.empty();
+        return out;
+    }
+
+    //! Drop the first `n` trades, in arrival order. The commit half of the pair.
+    void dropFirst(size_t n) {
+        if (n > tradeOrder_.size()) n = tradeOrder_.size();
+        for (size_t i = 0; i < n; ++i) trades_.erase(tradeOrder_[i]);
+        tradeOrder_.erase(tradeOrder_.begin(),
+                          tradeOrder_.begin() + static_cast<std::ptrdiff_t>(n));
         hasParsed_ = !trades_.empty();
     }
 
@@ -808,6 +942,12 @@ public:
         bool verbose = false;
         bool printWarnings = false;
 
+        //! TEST HOOK: make record() return null, as a real backend does when
+        //! every trade in a chunk fails to build. There is no other way to
+        //! exercise the batching path's failure behaviour from a test, and
+        //! "what happens to the pending batch when a record fails" is exactly
+        //! the property worth pinning.
+        bool failRecording = false;
     };
 
     explicit AADCMockKernelRecorder(const std::shared_ptr<MockConfig>& config)
@@ -818,6 +958,7 @@ public:
 
     //! Record an AADC kernel from parsed trades
     std::shared_ptr<AADCMockKernel> record(const AADCMockPortfolioParser& parser) {
+        if (options_.failRecording) return nullptr;   // see Options::failRecording
         auto kernel = std::make_shared<AADCMockKernel>();
 
         // ── Phase 1: Set up market with recording-time data ─────────────

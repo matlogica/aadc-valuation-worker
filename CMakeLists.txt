@@ -142,12 +142,50 @@ if(BUILD_HAZELCAST)
     set(BUILD_TESTS ${BUILD_VALUATION_TESTS_SAVED} CACHE BOOL "" FORCE)
 endif()
 
+# ─── SDK feature detection: host-native scalar JIT selector (aadc-ng #659) ────
+# hostScalarJitBackend() / CAADNG_Ctl_HostScalarJitBackend() arrived with #659.
+# Older SDKs (including the issue-654 partial-replay branch build) do not have
+# it. Without this detection the tree builds against 2.8.0 and FAILS against the
+# 654 branch -- found by building on a second host against both.
+#
+# When absent we fall back to CAADNG_Backend_CScalarF64, which is always
+# present, always correct, and merely slower to install than a JIT. Never fall
+# back to a hardcoded JIT id: they are arch-paired and the wrong one installs
+# zero segments silently (#659).
+#
+# THIS MUST SIT OUTSIDE if(BUILD_VALUATION_TESTS). It used to live inside it,
+# while add_subdirectory(python) is outside -- so a python-only build
+# (-DBUILD_VALUATION_TESTS=OFF) never got the define and silently fell back to
+# the C backend. Measured: AADCNG_HAS_HOST_JIT_BACKEND appeared 0 times in
+# compile_commands.json for a python-only configure against 3 with tests on.
+# That is exactly the silent slow path the comment above warns about.
+# UNSET THE CACHE FIRST. find_file writes a cached FILEPATH and skips the search
+# when it is already set, so reconfiguring an existing build dir against a
+# DIFFERENT SDK keeps the old header and the old answer. A stale TRUE against an
+# SDK without the symbol is a hard compile error; a stale FALSE against one that
+# has it silently selects the C backend.
+get_target_property(_aadc_inc_hj aadc INTERFACE_INCLUDE_DIRECTORIES)
+unset(_aadc_api_hdr CACHE)
+set(AADCNG_HAS_HOST_JIT FALSE)
+find_file(_aadc_api_hdr aadcNG/apiNG.h
+          HINTS ${_aadc_inc_hj} ${CMAKE_PREFIX_PATH} ${AADCNG_ROOT}
+          PATH_SUFFIXES include NO_DEFAULT_PATH)
+if(_aadc_api_hdr)
+    file(READ "${_aadc_api_hdr}" _aadc_api_src)
+    if(_aadc_api_src MATCHES "CAADNG_Ctl_HostScalarJitBackend")
+        set(AADCNG_HAS_HOST_JIT TRUE)
+        target_compile_definitions(aadc INTERFACE AADCNG_HAS_HOST_JIT_BACKEND=1)
+    endif()
+endif()
+message(STATUS "aadc-ng #659 host-native scalar JIT selector: ${AADCNG_HAS_HOST_JIT}")
+
 # ─── Tests ───────────────────────────────────────────────────────────────────
 if(BUILD_VALUATION_TESTS)
     if(NOT TARGET gtest)
         set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
         add_subdirectory(3rdparty/googletest)
     endif()
+
     add_subdirectory(mock)
 endif()
 

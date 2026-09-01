@@ -126,6 +126,16 @@ public:
      * \return Consolidated index for this input
      * \throws std::runtime_error if strict mode and input not pre-registered
      */
+    //! Would consolidateInput(name, ...) succeed? Decidable without mutating.
+    /*! consolidateInput has exactly one throw -- the strict-mode check on an
+        unregistered name -- and that check reads only `allowUnregistered_` and
+        `nameToId_`. So this is EXACT, not a heuristic: a caller that gets true
+        for every name of a kernel can consolidate the whole kernel without it
+        throwing. That is what makes trade registration all-or-nothing. */
+    bool canConsolidate(const std::string& name) const {
+        return allowUnregistered_ || nameToId_.find(name) != nameToId_.end();
+    }
+
     size_t consolidateInput(const std::string& name,
                             double time,
                             double recordingValue,

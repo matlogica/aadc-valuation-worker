@@ -16,7 +16,7 @@
 
 ### mock/ - Mock implementations and tests
 - `MockPricingWorker.hpp` / `AADCMockPricingWorker.hpp` - Type aliases
-- `test_aadc_mock_pricing.cpp` - 44 tests with real AADC recording
+- `test_aadc_mock_pricing.cpp` - 86 tests with real AADC recording
 - `test_result_storage.cpp` - 18 tests for ResultStorage
 
 ### python/ - Python bindings (pybind11)
@@ -40,7 +40,7 @@ ninja
 export LD_LIBRARY_PATH=../../aadc-ng-sdk/lib   # or <aadc-ng>/build-shared-cxx20
 
 # C++ tests
-./mock/aadc-valuation-aadc-mock-test-suite       # 44 tests
+./mock/aadc-valuation-aadc-mock-test-suite       # 86 tests
 ./mock/aadc-valuation-result-storage-test-suite  # 18 tests
 
 # Python tests
