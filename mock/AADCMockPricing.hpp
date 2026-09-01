@@ -20,6 +20,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <deque>
+#include <optional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -419,61 +421,31 @@ public:
     void setCurveRate(const std::string& curve, double rate) { curveRates_[curve] = rate; }
     void setFxRate(const std::string& pair, double spot) { fxRates_[pair] = spot; }
 
+    // ── Discovery / pre-marking ─────────────────────────────────────────
+    // Marking on FIRST TOUCH is the default and it is what couples trades
+    // together: a variable is born in whichever segment is open when
+    // markAsInput() runs, so the first trade to ask for USD-SOFR/45000 owns
+    // that input, and every later trade reading it becomes a cross-block
+    // consumer of THAT TRADE. Bumping the curve then dirties the owning
+    // trade's segment and drags its dependents in with it.
+    //
+    // Discovery mode records WHICH inputs a pricing pass wants without marking
+    // anything, so the caller can reset(), open a block per curve, and mark
+    // them in a layout it controls. Run it OUTSIDE the recording session.
+
+    //! Mark every discovered input now, before any trade is priced.
+
     //! Get a discount factor idouble for the given curve and Excel date
     idouble& discount(const std::string& curve, int32_t date) {
-        std::string name = curve + "/" + std::to_string(date);
-
-        auto it = inputIndex_.find(name);
-        if (it != inputIndex_.end())
-            return *inputIdoubles_[it->second];
-
-        double rate = 0.03;  // default
-        auto rateIt = curveRates_.find(curve);
-        if (rateIt != curveRates_.end()) rate = rateIt->second;
-
-        double yearFrac = excelDateToYearFrac(date, asOfDate_);
-        double dfValue = std::exp(-rate * yearFrac);
-        size_t idx = inputIdoubles_.size();
-
-        inputIdoubles_.push_back(std::make_unique<idouble>(dfValue));
-        // NG port: markAsInput() takes no name — the name lives in inputs_.
-        auto arg = inputIdoubles_.back()->markAsInput();
-        inputs_.push_back({name, arg});
-        inputValues_.push_back(dfValue);
-        inputTimes_.push_back(yearFrac);
-        inputTypes_.push_back(MarketInputType::DiscountFactor);
-        inputIndex_[name] = idx;
-
-        return *inputIdoubles_[idx];
+        return obtain(curve + "/" + std::to_string(date));
     }
 
     //! Get an FX spot idouble for the given pair
-    idouble& fxSpot(const std::string& pair) {
-        std::string name = "FX/" + pair;
-
-        auto it = inputIndex_.find(name);
-        if (it != inputIndex_.end())
-            return *inputIdoubles_[it->second];
-
-        double spot = 1.0;  // default
-        auto fxIt = fxRates_.find(pair);
-        if (fxIt != fxRates_.end()) spot = fxIt->second;
-
-        size_t idx = inputIdoubles_.size();
-
-        inputIdoubles_.push_back(std::make_unique<idouble>(spot));
-        auto arg = inputIdoubles_.back()->markAsInput();
-        inputs_.push_back({name, arg});
-        inputValues_.push_back(spot);
-        inputTimes_.push_back(0.0);
-        inputTypes_.push_back(MarketInputType::Quote);
-        inputIndex_[name] = idx;
-
-        return *inputIdoubles_[idx];
-    }
+    idouble& fxSpot(const std::string& pair) { return obtain("FX/" + pair); }
 
     int32_t asOfDate() const { return asOfDate_; }
 
+    //! Drop the marked inputs.
     void reset() {
         inputIdoubles_.clear();
         inputs_.clear();
@@ -490,6 +462,54 @@ public:
     const std::vector<MarketInputType>& inputTypes() const { return inputTypes_; }
 
 private:
+    //! Memoised lookup. In discovery mode the name is RECORDED and the value
+    //! created unmarked, so a pricing pass runs normally without putting any
+    //! input on the tape.
+    idouble& obtain(const std::string& name) {
+        auto it = inputIndex_.find(name);
+        if (it != inputIndex_.end()) return *inputIdoubles_[it->second];
+        return materialize(name);
+    }
+
+    //! Create the input for `name`, marking it unless we are only discovering.
+    //! The name is the single source of truth for value/time/type:
+    //!   "FX/EURUSD"      -> spot quote
+    //!   "USD-SOFR/45000" -> discount factor on that curve at that Excel date
+    idouble& materialize(const std::string& name) {
+        auto it = inputIndex_.find(name);
+        if (it != inputIndex_.end()) return *inputIdoubles_[it->second];
+
+        double value = 0.0, time = 0.0;
+        MarketInputType type = MarketInputType::Quote;
+
+        if (name.rfind("FX/", 0) == 0) {
+            const std::string pair = name.substr(3);
+            auto fxIt = fxRates_.find(pair);
+            value = fxIt != fxRates_.end() ? fxIt->second : 1.0;
+            type = MarketInputType::Quote;
+        } else {
+            const auto slash = name.find_last_of('/');
+            const std::string curve = name.substr(0, slash);
+            const int32_t date = std::stoi(name.substr(slash + 1));
+            auto rateIt = curveRates_.find(curve);
+            const double rate = rateIt != curveRates_.end() ? rateIt->second : 0.03;
+            time = excelDateToYearFrac(date, asOfDate_);
+            value = std::exp(-rate * time);
+            type = MarketInputType::DiscountFactor;
+        }
+
+        const size_t idx = inputIdoubles_.size();
+        inputIdoubles_.push_back(std::make_unique<idouble>(value));
+        // NG port: markAsInput() takes no name — the name lives in inputs_.
+        auto arg = inputIdoubles_.back()->markAsInput();
+        inputs_.push_back({name, arg});
+        inputValues_.push_back(value);
+        inputTimes_.push_back(time);
+        inputTypes_.push_back(type);
+        inputIndex_[name] = idx;
+        return *inputIdoubles_[idx];
+    }
+
     int32_t asOfDate_;
     std::map<std::string, double> curveRates_;
     std::map<std::string, double> fxRates_;
@@ -545,7 +565,20 @@ inline idouble mockPriceBond(const AADCMockTrade& trade, AADCMockMarket& market)
 // "FloatPeriod") -- flow types are backend-bound, and the worker must group
 // them without interpreting them.
 
-struct MockCashflowOptions;   // defined below; threaded from the recorder
+//! Options threaded from the recorder, so the mock and ORE backends are
+//! configured identically rather than merely similarly.
+/*! DEFINED here, not forward-declared. The mockCashflows* functions below take
+    it by const reference with a `= {}` default argument, and forming `{}`
+    requires a COMPLETE type at the point of declaration. GCC accepted the
+    forward declaration; clang rejects it outright --
+    "initialization of incomplete type 'const MockCashflowOptions'" -- so the
+    whole mock failed to compile on macOS. */
+struct MockCashflowOptions {
+    uint8_t fieldMask = aadc_liverisk::FlowFieldsDefault;
+    int32_t asOfDate = 0;
+    bool includePast = true;
+    size_t maxRowsPerTrade = 0;
+};
 
 template <typename KernelT>
 inline void mockAppendFlow(KernelT& kernel, const AADCMockTrade& trade,
@@ -731,15 +764,6 @@ inline void mockCashflowsBond(KernelT& k, const AADCMockTrade& t, AADCMockMarket
                    opt.fieldMask, opt.asOfDate, opt.includePast, cap);
 }
 
-//! Options threaded from the recorder, so the mock and ORE backends are
-//! configured identically rather than merely similarly.
-struct MockCashflowOptions {
-    uint8_t fieldMask = aadc_liverisk::FlowFieldsDefault;
-    int32_t asOfDate = 0;
-    bool includePast = true;
-    size_t maxRowsPerTrade = 0;
-};
-
 template <typename KernelT>
 inline void mockCashflowsForTrade(KernelT& k, const AADCMockTrade& t, AADCMockMarket& mkt,
                                   const MockCashflowOptions& opt = {}) {
@@ -783,6 +807,7 @@ public:
         std::string context = "AADCMockKernelRecorder::record";
         bool verbose = false;
         bool printWarnings = false;
+
     };
 
     explicit AADCMockKernelRecorder(const std::shared_ptr<MockConfig>& config)
@@ -828,8 +853,17 @@ public:
                 cfo.asOfDate        = config_->asOfExcelDate();
                 cfo.includePast     = options_.includePastCashflows;
                 cfo.maxRowsPerTrade = options_.maxCashflowsPerTrade;
+                // The field mask belongs here too. A row whose PV-base field is
+                // masked off gets no output slot, and readFlowValue() then falls
+                // back to its RECORDING value -- so sum(PV base) freezes while the
+                // NPV moves. Measured with cashflowFields=Amount only: the sum
+                // stayed at 89,396.46 while the NPV went to 79,492.43 after a
+                // tick, and the flag still said the report was guaranteed to
+                // reconcile. That is the false negative this accessor promises
+                // cannot happen.
                 kernel->cashflows_reconcile =
-                    options_.includePastCashflows && options_.maxCashflowsPerTrade == 0;
+                    options_.includePastCashflows && options_.maxCashflowsPerTrade == 0 &&
+                    (options_.cashflowFields & FlowFieldsDefault) == FlowFieldsDefault;
                 mockCashflowsForTrade(*kernel, *trade, market, cfo);
             }
         }

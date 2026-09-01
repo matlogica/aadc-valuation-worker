@@ -21,3 +21,7 @@ build-hz/
 
 # Jupyter checkpoint copies: stale duplicates of the real notebook
 .ipynb_checkpoints/
+
+# Out-of-tree build dirs used while benchmarking against multiple SDKs
+build-partial/
+build-253/

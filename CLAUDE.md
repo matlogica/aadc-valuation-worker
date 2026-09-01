@@ -16,8 +16,8 @@
 
 ### mock/ - Mock implementations and tests
 - `MockPricingWorker.hpp` / `AADCMockPricingWorker.hpp` - Type aliases
-- `test_aadc_mock_pricing.cpp` - 33 tests with real AADC recording
-- `test_result_storage.cpp` - 11 tests for ResultStorage
+- `test_aadc_mock_pricing.cpp` - 44 tests with real AADC recording
+- `test_result_storage.cpp` - 18 tests for ResultStorage
 
 ### python/ - Python bindings (pybind11)
 - Module name: `aadc_valuation_worker`
@@ -40,11 +40,11 @@ ninja
 export LD_LIBRARY_PATH=../../aadc-ng-sdk/lib   # or <aadc-ng>/build-shared-cxx20
 
 # C++ tests
-./mock/aadc-valuation-aadc-mock-test-suite       # 33 tests
-./mock/aadc-valuation-result-storage-test-suite  # 11 tests
+./mock/aadc-valuation-aadc-mock-test-suite       # 44 tests
+./mock/aadc-valuation-result-storage-test-suite  # 18 tests
 
 # Python tests
-PYTHONPATH=build/python python3 -m pytest ../python/ -v   # 26 tests
+PYTHONPATH=build/python python3 -m pytest ../python/ -v   # 64 tests
 ```
 
 ## Which aadc-ng artefact to build against
